@@ -2,7 +2,10 @@ import "server-only";
 import crypto from "crypto";
 import { adminAuth, adminDb, FieldValue } from "@/lib/firebase/admin";
 import { redactErrorMessage } from "@/lib/server/request-utils";
-import { deleteStoragePrefixAndCheckEmpty } from "@/lib/server/storage-provider";
+import {
+  deleteStoragePrefixAndCheckEmpty,
+  getActiveStorageProvider,
+} from "@/lib/server/storage-provider";
 import {
   activeReservationLockRef,
   listingReservationStatsRef,
@@ -11,6 +14,55 @@ import {
 
 const WRITE_CHUNK_SIZE = 400;
 const RETENTION_DAYS = 90;
+
+/**
+ * Kiểm tra user có giao dịch giữ chỗ 72h đã xác nhận hoặc tin đang ở trạng thái reserved hay không.
+ */
+export async function hasBlockingConfirmedTransactions(userId: string): Promise<boolean> {
+  const [confirmedBuyerSnap, confirmedSellerSnap, reservedListingSnap] = await Promise.all([
+    adminDb
+      .collection("reservations")
+      .where("buyerId", "==", userId)
+      .where("status", "==", "confirmed")
+      .limit(1)
+      .get(),
+    adminDb
+      .collection("reservations")
+      .where("sellerId", "==", userId)
+      .where("status", "==", "confirmed")
+      .limit(1)
+      .get(),
+    adminDb
+      .collection("listings")
+      .where("sellerId", "==", userId)
+      .where("status", "==", "reserved")
+      .limit(1)
+      .get(),
+  ]);
+  return !confirmedBuyerSnap.empty || !confirmedSellerSnap.empty || !reservedListingSnap.empty;
+}
+
+/**
+ * Mở khóa bù nếu tài khoản bị kẹt ở trạng thái `freezing` mà thực tế vẫn còn giao dịch `confirmed` đang hiệu lực.
+ */
+export async function unlockFrozenAccountOnAbortedDelete(userId: string): Promise<void> {
+  const userRef = adminDb.collection("users").doc(userId);
+  const pendingRef = adminDb.collection("pendingDeletions").doc(userId);
+  await adminDb.runTransaction(async (tx) => {
+    tx.set(
+      userRef,
+      {
+        accountStatus: "active",
+        deletionState: FieldValue.delete(),
+        deletionJobId: FieldValue.delete(),
+        deletionRequestedAt: FieldValue.delete(),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+    tx.delete(pendingRef);
+  });
+}
 
 function retentionDeadlineDate(nowMs = Date.now()): Date {
   return new Date(nowMs + RETENTION_DAYS * 24 * 60 * 60 * 1000);
@@ -92,6 +144,22 @@ export async function purgeUserData(
   userId: string,
   initialStudentIdHash?: string | null
 ): Promise<void> {
+  let studentIdHash = initialStudentIdHash || null;
+  const [pendingSnap, verifSnap] = await Promise.all([
+    adminDb.collection("pendingDeletions").doc(userId).get(),
+    adminDb.collection("verifications").doc(userId).get(),
+  ]);
+
+  // Nếu bản ghi vẫn ở `freezing` (request xóa gốc bị timeout trước khi kiểm tra giao dịch confirmed),
+  // bắt buộc kiểm tra lại giao dịch 72h trước khi khóa Auth hoặc xóa dữ liệu!
+  if (pendingSnap.exists && pendingSnap.data()?.status === "freezing") {
+    const hasBlocking = await hasBlockingConfirmedTransactions(userId);
+    if (hasBlocking) {
+      await unlockFrozenAccountOnAbortedDelete(userId);
+      return;
+    }
+  }
+
   // Phase 0: Re-verify Auth disabled before destructive purge
   try {
     const authUser = await adminAuth.getUser(userId);
@@ -105,12 +173,6 @@ export async function purgeUserData(
       throw err;
     }
   }
-
-  let studentIdHash = initialStudentIdHash || null;
-  const [pendingSnap, verifSnap] = await Promise.all([
-    adminDb.collection("pendingDeletions").doc(userId).get(),
-    adminDb.collection("verifications").doc(userId).get(),
-  ]);
 
   if (!studentIdHash && pendingSnap.exists) {
     studentIdHash = (pendingSnap.data()?.studentIdHash as string) || null;
@@ -141,10 +203,13 @@ export async function purgeUserData(
     (d) => !activeStatuses.has(String(d.data()?.status || ""))
   );
 
-  // Batch <= 100 reservations -> <= 400 writes/commit
-  for (let i = 0; i < activeResDocs.length; i += 100) {
+  // Batch <= 60 reservations (<= 60*5 = 300 writes + gộp stats theo Map => luôn an toàn < 400 << 500)
+  for (let i = 0; i < activeResDocs.length; i += 60) {
     const batch = adminDb.batch();
-    for (const doc of activeResDocs.slice(i, i + 100)) {
+    const listingPendingDec = new Map<string, number>();
+    const buyerPendingDec = new Map<string, number>();
+
+    for (const doc of activeResDocs.slice(i, i + 60)) {
       const r = doc.data() || {};
       const listingId = String(r.listingId || "");
       const buyerId = String(r.buyerId || "");
@@ -168,24 +233,10 @@ export async function purgeUserData(
         batch.delete(activeReservationLockRef(listingId, buyerId));
       }
       if (r.status === "pending" && listingId) {
-        batch.set(
-          listingReservationStatsRef(listingId),
-          {
-            pendingCount: FieldValue.increment(-1),
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true }
-        );
+        listingPendingDec.set(listingId, (listingPendingDec.get(listingId) || 0) + 1);
       }
       if (r.status === "pending" && buyerId && buyerId !== userId) {
-        batch.set(
-          userReservationStatsRef(buyerId),
-          {
-            pendingCount: FieldValue.increment(-1),
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true }
-        );
+        buyerPendingDec.set(buyerId, (buyerPendingDec.get(buyerId) || 0) + 1);
       }
 
       const targetNotifyUser = isBuyerDeleted ? sellerId : buyerId;
@@ -201,6 +252,28 @@ export async function purgeUserData(
         });
       }
     }
+
+    for (const [lId, dec] of Array.from(listingPendingDec.entries())) {
+      batch.set(
+        listingReservationStatsRef(lId),
+        {
+          pendingCount: FieldValue.increment(-dec),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+    for (const [bId, dec] of Array.from(buyerPendingDec.entries())) {
+      batch.set(
+        userReservationStatsRef(bId),
+        {
+          pendingCount: FieldValue.increment(-dec),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+
     await batch.commit();
   }
 
@@ -238,6 +311,7 @@ export async function purgeUserData(
   }
 
   // Phase 2: Durable Storage cleanup BEFORE Firestore recursiveDelete cho hội thoại chat
+  // Nếu hội thoại đang có báo cáo lừa đảo/vi phạm pending, trì hoãn xóa ảnh bằng chứng 90 ngày thay vì hủy ngay
   const convSnap = await adminDb
     .collection("conversations")
     .where("participantIds", "array-contains", userId)
@@ -245,21 +319,61 @@ export async function purgeUserData(
 
   for (const convDoc of convSnap.docs) {
     const convId = convDoc.id;
-    await deletePrefixAndVerifyEmpty({
-      prefix: `private/chats/${convId}/`,
-      jobId: `chat_${convId}`,
-      ownerUid: userId,
-      conversationId: convId,
-      reason: "account_delete_chat",
-    });
+    let hasPendingReport = false;
+    try {
+      const pendingRepSnap = await adminDb
+        .collection("reports")
+        .where("targetType", "==", "conversation")
+        .where("targetId", "==", convId)
+        .where("status", "==", "pending")
+        .limit(1)
+        .get();
+      hasPendingReport = !pendingRepSnap.empty;
+    } catch {
+      hasPendingReport = false;
+    }
+
+    if (hasPendingReport) {
+      await adminDb
+        .collection("storageCleanupJobs")
+        .doc(`chat_${convId}`)
+        .set(
+          {
+            jobId: `chat_${convId}`,
+            kind: "prefix",
+            targetPath: `private/chats/${convId}/`,
+            ownerUid: userId,
+            conversationId: convId,
+            reason: "account_delete_chat_deferred_report_evidence",
+            status: "pending",
+            deadLetter: false,
+            attempts: 0,
+            nextAttemptAt: purgeAt,
+            createdAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+    } else {
+      await deletePrefixAndVerifyEmpty({
+        prefix: `private/chats/${convId}/`,
+        jobId: `chat_${convId}`,
+        ownerUid: userId,
+        conversationId: convId,
+        reason: "account_delete_chat",
+      });
+    }
     await adminDb.recursiveDelete(convDoc.ref);
   }
 
   // Phase 3: Xóa các thư mục Storage cá nhân và verify trống trước khi tiếp tục
+  // Bỏ qua prefix legacy `listings/{userId}/` khi dùng Cloudinary để tiết kiệm hạn mức Admin API
   const userPrefixes: Array<{ prefix: string; jobId: string }> = [
     { prefix: `private/cards/${userId}/`, jobId: `cards_${userId}` },
     { prefix: `public/listings/${userId}/`, jobId: `listings_pub_${userId}` },
-    { prefix: `listings/${userId}/`, jobId: `listings_leg_${userId}` },
+    ...(getActiveStorageProvider() === "firebase"
+      ? [{ prefix: `listings/${userId}/`, jobId: `listings_leg_${userId}` }]
+      : []),
     { prefix: `public/avatars/${userId}/`, jobId: `avatars_${userId}` },
   ];
   for (const item of userPrefixes) {
@@ -390,14 +504,27 @@ export async function purgeUserData(
       updatedAt: FieldValue.serverTimestamp(),
     });
   }
+  const anonymizeEvidenceList = (rawList: unknown) =>
+    Array.isArray(rawList)
+      ? (rawList as Array<Record<string, unknown>>).map((ev) =>
+          ev && ev.senderId === userId ? { ...ev, senderId: pseudoId } : ev
+        )
+      : undefined;
+
   for (const d of reportsAsReporterSnap.docs) {
-    mergeRetentionUpdate(d.ref, {
+    const rData = d.data() || {};
+    const patch: Record<string, unknown> = {
       reporterId: pseudoId,
       pseudonymized: true,
       retentionReason: "moderation_audit",
       retentionPurgeAt: purgeAt,
       updatedAt: FieldValue.serverTimestamp(),
-    });
+    };
+    const nextEvidence = anonymizeEvidenceList(rData.evidence);
+    if (nextEvidence) patch.evidence = nextEvidence;
+    const nextEvidenceMsgs = anonymizeEvidenceList(rData.evidenceMessages);
+    if (nextEvidenceMsgs) patch.evidenceMessages = nextEvidenceMsgs;
+    mergeRetentionUpdate(d.ref, patch);
   }
   for (const d of reportsAsReportedSnap.docs) {
     const rData = d.data() || {};
@@ -408,11 +535,10 @@ export async function purgeUserData(
       retentionPurgeAt: purgeAt,
       updatedAt: FieldValue.serverTimestamp(),
     };
-    if (Array.isArray(rData.evidence)) {
-      patch.evidence = (rData.evidence as Array<Record<string, unknown>>).map((ev) =>
-        ev && ev.senderId === userId ? { ...ev, senderId: pseudoId } : ev
-      );
-    }
+    const nextEvidence = anonymizeEvidenceList(rData.evidence);
+    if (nextEvidence) patch.evidence = nextEvidence;
+    const nextEvidenceMsgs = anonymizeEvidenceList(rData.evidenceMessages);
+    if (nextEvidenceMsgs) patch.evidenceMessages = nextEvidenceMsgs;
     mergeRetentionUpdate(d.ref, patch);
   }
   for (const d of appealsSnap.docs) {

@@ -3,7 +3,11 @@ import crypto from "crypto";
 import { verifyCronRequest } from "@/lib/server/cron";
 import { withApi } from "@/lib/server/http";
 import { adminDb } from "@/lib/firebase/admin";
-import { purgeUserData } from "@/lib/services/account-purge";
+import {
+  hasBlockingConfirmedTransactions,
+  purgeUserData,
+  unlockFrozenAccountOnAbortedDelete,
+} from "@/lib/services/account-purge";
 import {
   acquireDocLease,
   computeBackoffWithJitter,
@@ -84,6 +88,17 @@ export const GET = withApi(async (req: NextRequest) => {
     const nextAttempts = currentAttempts + 1;
 
     try {
+      // Nếu bản ghi kẹt ở `freezing` (request xóa gốc bị timeout trước bước kiểm tra 72h),
+      // bắt buộc kiểm tra lại giao dịch confirmed; nếu vẫn còn giao dịch -> mở khóa bù thay vì xóa.
+      if (data.status === "freezing") {
+        const hasBlocking = await hasBlockingConfirmedTransactions(uid);
+        if (hasBlocking) {
+          await unlockFrozenAccountOnAbortedDelete(uid);
+          skippedLeaseCount++;
+          continue;
+        }
+      }
+
       await purgeUserData(uid, hash);
       purgedCount++;
     } catch (err) {

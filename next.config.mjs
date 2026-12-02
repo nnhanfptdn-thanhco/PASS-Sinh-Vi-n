@@ -21,6 +21,8 @@ const configuredBuckets = Array.from(
       `${firebaseProjectId}.appspot.com`,
       "cho-pass-sv.firebasestorage.app",
       "cho-pass-sv.appspot.com",
+      "cho-pass-sv-prod.firebasestorage.app",
+      "cho-pass-sv-prod.appspot.com",
     ].filter(Boolean)
   )
 );
@@ -55,7 +57,7 @@ const remotePatterns = [
   },
   {
     protocol: "https",
-    hostname: "lh3.googleusercontent.com",
+    hostname: "*.googleusercontent.com",
   },
 ];
 
@@ -102,6 +104,10 @@ const nextConfig = {
         headers: [{ key: "Cache-Control", value: "no-store, private" }],
       },
       {
+        source: "/api/account/:path*",
+        headers: [{ key: "Cache-Control", value: "no-store, private" }],
+      },
+      {
         source: "/(.*)",
         headers: [
           {
@@ -131,7 +137,7 @@ const nextConfig = {
           {
             key: "Content-Security-Policy-Report-Only",
             value:
-              `default-src 'self'; script-src ${cspScriptSrc}; connect-src 'self' https://*.googleapis.com https://*.firebaseapp.com https://firebasestorage.googleapis.com https://api.cloudinary.com https://accounts.google.com; frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; img-src 'self' blob: data: https://res.cloudinary.com https://firebasestorage.googleapis.com https://storage.googleapis.com https://images.unsplash.com https://lh3.googleusercontent.com; style-src 'self' 'unsafe-inline'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self';`,
+              `default-src 'self'; script-src ${cspScriptSrc}; connect-src 'self' https://*.googleapis.com https://*.firebaseapp.com https://firebasestorage.googleapis.com https://api.cloudinary.com https://accounts.google.com; frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; img-src 'self' blob: data: https://res.cloudinary.com https://firebasestorage.googleapis.com https://storage.googleapis.com https://images.unsplash.com https://*.googleusercontent.com; style-src 'self' 'unsafe-inline'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self';`,
           },
         ],
       },

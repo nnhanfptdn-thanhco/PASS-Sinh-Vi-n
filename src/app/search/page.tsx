@@ -52,6 +52,11 @@ function SearchContent() {
   const [items, setItems] = React.useState<PublicListingDTO[]>([]);
   const [nextCursor, setNextCursor] = React.useState<string | undefined>(undefined);
   const [favoriteIds, setFavoriteIds] = React.useState<Set<string>>(new Set());
+  const favInFlightRef = React.useRef<Set<string>>(new Set());
+  const loadMoreAbortRef = React.useRef<AbortController | null>(null);
+  const [pendingSameSchool, setPendingSameSchool] = React.useState(
+    searchParams.get("sameSchool") === "true"
+  );
 
   const lastPushedQueryRef = React.useRef<string>(searchParamsKey);
 
@@ -63,6 +68,7 @@ function SearchContent() {
     setQuery(searchParams.get("q") || "");
     setSelectedCategory(searchParams.get("category") || "all");
     const wantSameSchool = searchParams.get("sameSchool") === "true";
+    setPendingSameSchool(wantSameSchool);
     setSelectedSchool(
       wantSameSchool && profile?.schoolCode
         ? profile.schoolCode
@@ -76,12 +82,15 @@ function SearchContent() {
     setSortBy(searchParams.get("sort") || "relevant");
   }, [searchParamsKey, searchParams, profile?.schoolCode]);
 
-  // Hỗ trợ ?sameSchool=true ngay khi profile.schoolCode sẵn sàng
+  // Hỗ trợ ?sameSchool=true ngay khi profile.schoolCode sẵn sàng (không bị mất sau debounce 300ms)
   React.useEffect(() => {
-    if (searchParams.get("sameSchool") === "true" && profile?.schoolCode && selectedSchool === "all") {
-      setSelectedSchool(profile.schoolCode);
+    if (pendingSameSchool && profile?.schoolCode) {
+      if (selectedSchool === "all") {
+        setSelectedSchool(profile.schoolCode);
+      }
+      setPendingSameSchool(false);
     }
-  }, [searchParams, profile?.schoolCode, selectedSchool]);
+  }, [pendingSameSchool, profile?.schoolCode, selectedSchool]);
 
   // Đồng bộ trạng thái yêu thích ban đầu
   React.useEffect(() => {
@@ -135,12 +144,13 @@ function SearchContent() {
     ]
   );
 
-  // Đồng bộ bộ lọc lên URL
+  // Đồng bộ bộ lọc lên URL (giữ lại sameSchool=true khi đang chờ profile.schoolCode nạp xong)
   const syncParamsToUrl = React.useCallback(() => {
     const params = new URLSearchParams();
     if (query.trim()) params.set("q", query.trim());
     if (selectedCategory !== "all") params.set("category", selectedCategory);
     if (selectedSchool !== "all") params.set("school", selectedSchool);
+    else if (pendingSameSchool) params.set("sameSchool", "true");
     if (selectedProvince !== "all") params.set("province", selectedProvince);
     if (onlyUrgent) params.set("urgent", "true");
     if (onlyShipping) params.set("shipping", "true");
@@ -153,11 +163,16 @@ function SearchContent() {
       lastPushedQueryRef.current = queryString;
       router.replace(queryString ? `/search?${queryString}` : "/search", { scroll: false });
     }
-  }, [query, selectedCategory, selectedSchool, selectedProvince, onlyUrgent, onlyShipping, minPrice, maxPrice, sortBy, router]);
+  }, [query, selectedCategory, selectedSchool, pendingSameSchool, selectedProvince, onlyUrgent, onlyShipping, minPrice, maxPrice, sortBy, router]);
 
-  // Thực hiện tìm kiếm với AbortController
+  // Thực hiện tìm kiếm với AbortController (hủy mọi request loadMore cũ đang bay)
   const performSearch = React.useCallback(
     async (signal?: AbortSignal) => {
+      if (loadMoreAbortRef.current) {
+        loadMoreAbortRef.current.abort();
+        loadMoreAbortRef.current = null;
+        setIsLoadingMore(false);
+      }
       setIsLoading(true);
       setFetchError(null);
 
@@ -189,12 +204,20 @@ function SearchContent() {
 
   const handleLoadMore = async () => {
     if (!nextCursor || isLoadingMore) return;
+    if (loadMoreAbortRef.current) {
+      loadMoreAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    loadMoreAbortRef.current = controller;
     setIsLoadingMore(true);
     try {
       const params = buildSearchQueryParams(nextCursor);
-      const res = await fetch(`/api/listings/search?${params.toString()}`);
+      const res = await fetch(`/api/listings/search?${params.toString()}`, {
+        signal: controller.signal,
+      });
       if (!res.ok) throw new Error("Không thể tải thêm kết quả");
       const data = await res.json();
+      if (controller.signal.aborted) return;
       if (Array.isArray(data.items)) {
         setItems((prev) => {
           const seen = new Set(prev.map((i) => i.id));
@@ -202,10 +225,15 @@ function SearchContent() {
         });
       }
       setNextCursor(typeof data.nextCursor === "string" ? data.nextCursor : undefined);
-    } catch {
-      setFetchError("Không thể tải thêm tin đăng. Vui lòng thử lại.");
+    } catch (err: unknown) {
+      if ((err as Error)?.name !== "AbortError") {
+        setFetchError("Không thể tải thêm tin đăng. Vui lòng thử lại.");
+      }
     } finally {
-      setIsLoadingMore(false);
+      if (loadMoreAbortRef.current === controller) {
+        loadMoreAbortRef.current = null;
+        setIsLoadingMore(false);
+      }
     }
   };
 
@@ -228,12 +256,61 @@ function SearchContent() {
       router.push("/auth/login?next=/search?sameSchool=true");
       return;
     }
-    if (selectedSchool === profile?.schoolCode) {
+    if (!profile?.schoolCode) {
+      router.push("/auth/onboarding");
+      return;
+    }
+    if (selectedSchool === profile.schoolCode) {
       setSelectedSchool("all");
-    } else if (profile?.schoolCode) {
+      setPendingSameSchool(false);
+    } else {
       setSelectedSchool(profile.schoolCode);
+      setPendingSameSchool(false);
     }
   };
+
+  const handleToggleFavorite = React.useCallback(
+    async (listingId: string) => {
+      if (!user) {
+        router.push(`/auth/login?next=${encodeURIComponent(`/listings/${listingId}`)}`);
+        return;
+      }
+      if (favInFlightRef.current.has(listingId)) return;
+      favInFlightRef.current.add(listingId);
+      const wasFav = favoriteIds.has(listingId);
+      setFavoriteIds((prev) => {
+        const next = new Set(prev);
+        if (wasFav) next.delete(listingId);
+        else next.add(listingId);
+        return next;
+      });
+      try {
+        const res = await authFetch("/api/favorites/toggle", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ listingId }),
+        });
+        if (!res.ok) {
+          setFavoriteIds((prev) => {
+            const next = new Set(prev);
+            if (wasFav) next.add(listingId);
+            else next.delete(listingId);
+            return next;
+          });
+        }
+      } catch {
+        setFavoriteIds((prev) => {
+          const next = new Set(prev);
+          if (wasFav) next.add(listingId);
+          else next.delete(listingId);
+          return next;
+        });
+      } finally {
+        favInFlightRef.current.delete(listingId);
+      }
+    },
+    [user, favoriteIds, router]
+  );
 
   const getProximity = (item: PublicListingDTO): "sameSchool" | "sameCity" | "nationwide" => {
     if (profile?.schoolCode && item.schoolCode === profile.schoolCode) {
@@ -478,6 +555,7 @@ function SearchContent() {
                   campusDelivery={item.shippingMethods?.campusDelivery}
                   condition={item.condition}
                   isFavorite={favoriteIds.has(item.id)}
+                  onToggleFavorite={handleToggleFavorite}
                 />
               ))}
             </div>

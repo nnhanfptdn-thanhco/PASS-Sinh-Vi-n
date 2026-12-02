@@ -77,16 +77,25 @@ describe("Cloudinary Dual Storage Provider & Private Media Token Security", () =
     expect(desc.url).toBe("https://api.cloudinary.com/v1_1/demo-chopass/image/upload");
     expect(desc.fields?.type).toBe("authenticated");
     expect(desc.fields?.overwrite).toBe("false");
-    expect(desc.fields?.allowed_formats).toBe("webp,jpg,jpeg");
+    expect(desc.fields?.allowed_formats).toBe("webp");
     expect(desc.fields?.context).toBe("sessionId=sess_12345678");
 
     const expectedSig = crypto
       .createHash("sha1")
       .update(
-        "allowed_formats=webp,jpg,jpeg&context=sessionId=sess_12345678&overwrite=false&public_id=private/cards/uid1/sess_12345678&timestamp=1700000000&type=authenticatedsuper-secret-cloudinary-key-1234"
+        "allowed_formats=webp&context=sessionId=sess_12345678&overwrite=false&public_id=private/cards/uid1/sess_12345678&timestamp=1700000000&type=authenticatedsuper-secret-cloudinary-key-1234"
       )
       .digest("hex");
     expect(desc.fields?.signature).toBe(expectedSig);
+
+    const jpgDesc = createUploadDescriptor({
+      storagePath: "public/avatars/uid1/sess_12345678.jpg",
+      kind: "avatar",
+      sessionId: "sess_12345678",
+      nowSec: 1700000000,
+    });
+    expect(jpgDesc.fields?.type).toBe("upload");
+    expect(jpgDesc.fields?.allowed_formats).toBe("jpg,jpeg");
   });
 
   it("isAllowedCloudinaryPublicUrl chỉ chấp nhận đúng cloudName và đúng thư mục user", () => {

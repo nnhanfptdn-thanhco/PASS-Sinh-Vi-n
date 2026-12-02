@@ -242,7 +242,10 @@ describe("Phase 1 Remediation Test Suite (C3 - C10)", () => {
         } as any;
       }
       return {
-        doc: vi.fn(() => ({ path: `${name}/id` })),
+        doc: vi.fn((docId?: string) => ({
+          path: `${name}/${docId || "id"}`,
+          get: vi.fn().mockResolvedValue({ exists: true, data: () => ({ pendingCount: 0, activeCount: 1 }) }),
+        })),
         where: vi.fn().mockReturnThis(),
         limit: vi.fn().mockReturnThis(),
         get: vi.fn().mockResolvedValue({ empty: true, docs: [] }),
@@ -585,23 +588,38 @@ describe("Phase 1 Remediation Test Suite (C3 - C10)", () => {
     const jobUpdateSpy = vi.fn().mockResolvedValue(true);
     const alertSetSpy = vi.fn().mockResolvedValue(true);
     const logAddSpy = vi.fn().mockResolvedValue({ id: "l1" });
+    const jobDocRef = { path: "pendingDeletions/u_stuck_1" };
+    const alertDocRef = { path: "deadLetterAlerts/pendingDeletions_u_stuck_1" };
+
+    vi.spyOn(adminModule.adminDb, "runTransaction").mockImplementation(async (cb: any) => {
+      return cb({
+        get: vi.fn(async (ref: any) => {
+          if (ref === jobDocRef || ref?.path === "pendingDeletions/u_stuck_1") {
+            return { exists: true, data: () => ({ deadLetter: true, status: "dead_letter" }) };
+          }
+          return { exists: false, data: () => ({}) };
+        }),
+        update: jobUpdateSpy,
+        set: alertSetSpy,
+        delete: vi.fn(),
+      });
+    });
 
     vi.spyOn(adminModule.adminDb, "collection").mockImplementation((col: string) => {
       if (col === "pendingDeletions") {
         return {
-          doc: () => ({
-            get: vi.fn().mockResolvedValue({ exists: true, data: () => ({ deadLetter: true }) }),
-            update: jobUpdateSpy,
-          }),
+          doc: () => jobDocRef,
         } as any;
       }
       if (col === "deadLetterAlerts") {
-        return { doc: () => ({ set: alertSetSpy }) } as any;
+        return { doc: () => alertDocRef } as any;
       }
       if (col === "adminLogs") {
         return { add: logAddSpy } as any;
       }
-      return {} as any;
+      return {
+        doc: vi.fn((id: string) => ({ path: `${col}/${id}` })),
+      } as any;
     });
 
     const { POST } = await import("../src/app/api/admin/dlq/route");
@@ -619,12 +637,14 @@ describe("Phase 1 Remediation Test Suite (C3 - C10)", () => {
     const res = await POST(req);
     expect(res.status).toBe(200);
     expect(jobUpdateSpy).toHaveBeenCalledWith(
+      jobDocRef,
       expect.objectContaining({
         deadLetter: false,
         status: "pending",
         attempts: 0,
       })
     );
+    expect(alertSetSpy).toHaveBeenCalled();
     expect(logAddSpy).toHaveBeenCalled();
   });
 });

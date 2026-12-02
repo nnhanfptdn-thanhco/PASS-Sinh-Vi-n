@@ -39,7 +39,14 @@ export const POST = withApi(async (req: NextRequest) => {
   });
 
   let reportedUserId: string | null = null;
-  let evidence: Array<{ id: string; senderId: string; text: string; createdAtMs: number | null }> = [];
+  let evidence: Array<{
+    id: string;
+    senderId: string;
+    type: string;
+    text: string;
+    attachmentPath: string | null;
+    createdAtMs: number | null;
+  }> = [];
 
   if (targetType === "listing") {
     const snap = await adminDb.collection("listings").doc(targetId).get();
@@ -68,35 +75,55 @@ export const POST = withApi(async (req: NextRequest) => {
         return {
           id: d.id,
           senderId: String(m.senderId || ""),
+          type: String(m.type || "text"),
           text: String(m.text || "").slice(0, 1000),
+          attachmentPath: typeof m.attachmentPath === "string" ? m.attachmentPath : null,
           createdAtMs: m.createdAt?.toMillis?.() ?? null,
         };
       })
       .reverse();
   }
 
-  const reportDocId = `${reporterId}_${targetType}_${targetId}`;
-  try {
-    await adminDb.collection("reports").doc(reportDocId).create({
-      id: reportDocId,
+  // Cho phép báo cáo lại nếu báo cáo trước đó đã được xử lý xong, nhưng chặn spam khi đang có báo cáo pending
+  const reportRef = adminDb.collection("reports").doc();
+  const lockDocId = `${reporterId}_${targetType}_${targetId}`;
+  const legacyReportRef = adminDb.collection("reports").doc(lockDocId);
+
+  await adminDb.runTransaction(async (tx) => {
+    const [existingPendingSnap, legacySnap] = await Promise.all([
+      tx.get(
+        adminDb
+          .collection("reports")
+          .where("reporterId", "==", reporterId)
+          .where("targetType", "==", targetType)
+          .where("targetId", "==", targetId)
+          .where("status", "==", "pending")
+          .limit(1)
+      ),
+      tx.get(legacyReportRef),
+    ]);
+
+    if (!existingPendingSnap.empty) {
+      throw new ApiError(409, "ALREADY_REPORTED", "Bạn đã gửi báo cáo cho mục này và đang chờ xét duyệt.");
+    }
+    if (legacySnap.exists && legacySnap.data()?.status === "pending") {
+      throw new ApiError(409, "ALREADY_REPORTED", "Bạn đã gửi báo cáo cho mục này và đang chờ xét duyệt.");
+    }
+
+    tx.create(reportRef, {
+      id: reportRef.id,
       reporterId,
       reportedUserId,
       targetType,
       targetId,
       reason,
       details: details || "",
-      evidenceMessages: evidence, // do server lấy, không phải dữ liệu client
+      evidence, // chuẩn tên trường `evidence` khớp với account-purge pseudonymization
       status: "pending",
       createdAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
     });
-  } catch (err: unknown) {
-    const e = err as { code?: number; message?: string };
-    if (e?.code === 6 || e?.message?.includes("already exists")) {
-      throw new ApiError(409, "ALREADY_REPORTED", "Bạn đã báo cáo mục này rồi.");
-    }
-    throw err;
-  }
+  });
 
   return NextResponse.json({
     success: true,

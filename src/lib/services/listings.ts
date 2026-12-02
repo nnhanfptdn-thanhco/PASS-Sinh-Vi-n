@@ -254,7 +254,7 @@ export async function getSellerActiveListings(
   const querySnap = await adminDb
     .collection("listings")
     .where("sellerId", "==", sellerId)
-    .where("status", "==", "active")
+    .where("status", "in", ["active", "reserved"])
     .get();
 
   const validListings: PublicListingDTO[] = [];

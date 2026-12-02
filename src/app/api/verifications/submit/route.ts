@@ -41,8 +41,8 @@ export const POST = withApi(async (req: NextRequest) => {
     );
   }
 
-  // 3. Đọc dữ liệu gửi lên (hỗ trợ tối đa 1MB cho payload ảnh WebP Base64 dự phòng)
-  const body = await readJson(req, 1024 * 1024);
+  // 3. Đọc dữ liệu gửi lên (giới hạn 64KB, không còn nhận Base64)
+  const body = await readJson(req, 64 * 1024);
   const data = submitVerificationSchema.parse(body);
 
   // 3b. Kiểm tra tên hiển thị: cấm SĐT/Zalo/Link và cấm giả mạo Ban Quản Trị
@@ -51,26 +51,14 @@ export const POST = withApi(async (req: NextRequest) => {
     throw new ApiError(400, "INVALID_DISPLAY_NAME", nameValidation.error!);
   }
 
-  // 4. Kiểm tra đường dẫn ảnh thẻ (Bắt buộc Cloud Storage private/cards/{userId}/...)
-  const CARD_PATH_RE = new RegExp(`^private/cards/${userId}/[A-Za-z0-9_-]{4,64}\\.(webp|jpg)$`);
+  // 4. Kiểm tra cú pháp đường dẫn ảnh thẻ (chưa gọi Cloudinary Admin API trước rate-limit!)
+  const escapedUid = userId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const CARD_PATH_RE = new RegExp(`^private/cards/${escapedUid}/[A-Za-z0-9_-]{4,64}\\.(webp|jpg)$`);
   if (!CARD_PATH_RE.test(data.cardStoragePath)) {
     throw new ApiError(400, "INVALID_CARD_PATH", "Tệp ảnh thẻ sinh viên không hợp lệ hoặc không thuộc tài khoản của bạn.");
   }
-  try {
-    const meta = await getStorageObjectMetadata(data.cardStoragePath);
-    if (!meta.exists) {
-      throw new ApiError(400, "CARD_FILE_NOT_FOUND", "Không tìm thấy tệp ảnh thẻ trên hệ thống lưu trữ. Vui lòng tải lại ảnh.");
-    }
-    if (!/^image\/(webp|jpeg)$/.test(meta.contentType) || meta.sizeBytes > 10 * 1024 * 1024) {
-      throw new ApiError(400, "INVALID_CARD_FILE", "Ảnh thẻ phải là WebP/JPEG dưới 10MB.");
-    }
-  } catch (storageErr) {
-    if (storageErr instanceof ApiError) throw storageErr;
-    console.error("Lỗi kiểm tra tệp thẻ trên Storage:", storageErr);
-    throw new ApiError(503, "STORAGE_UNAVAILABLE", "Không thể xác minh tệp thẻ trên hệ thống lưu trữ. Vui lòng thử lại sau.");
-  }
 
-  // 5. Kiểm tra trường học và campus
+  // 5. Kiểm tra trường học và campus TRƯỚC khi chạm Storage/rate-limit
   const matchedSchool = (universitiesData as Array<{
     code: string;
     name: string;
@@ -88,7 +76,7 @@ export const POST = withApi(async (req: NextRequest) => {
     }
   }
 
-  // 6. Chặn nhanh trước khi tiêu thụ lượt rate-limit (P2-1)
+  // 6. Chặn nhanh nếu đã duyệt/đang chờ duyệt TRƯỚC khi gọi Storage hoặc trừ rate-limit
   const existing = await adminDb.collection("verifications").doc(userId).get();
   const st = existing.exists ? existing.data()?.status : null;
   if (st === "approved") {
@@ -98,7 +86,7 @@ export const POST = withApi(async (req: NextRequest) => {
     throw new ApiError(400, "VERIFICATION_PENDING", "Hồ sơ của bạn đang được xét duyệt. Vui lòng chờ phản hồi từ Ban Quản Trị.");
   }
 
-  // 7. Giới hạn tần suất: Tối đa 3 lần nộp hồ sơ / ngày (chỉ trừ lượt sau khi payload hợp lệ)
+  // 7. Giới hạn tần suất: Tối đa 3 lần nộp hồ sơ / ngày (trước khi gọi Storage Admin API chống DoS 500/giờ)
   await consumeRateLimit({
     scope: "submit_verification",
     key: userId,
@@ -107,15 +95,59 @@ export const POST = withApi(async (req: NextRequest) => {
     customMessage: "Bạn đã nộp hồ sơ 3 lần trong hôm nay. Vui lòng đợi Ban Quản Trị xét duyệt.",
   });
 
-  // 8. Tính mã băm HMAC-SHA256 & tham chiếu
-  const verifRef = adminDb.collection("verifications").doc(userId);
-  const studentIdHash = computeStudentIdHash(data.schoolCode, data.studentId);
-  const hashLockRef = adminDb.collection("studentIdHashes").doc(studentIdHash);
+  // 7b. Xác minh tệp thẻ: ưu tiên dùng kết quả đã finalize từ uploadSessions để tránh đốt Admin API lần 2
   const cardFileName = data.cardStoragePath.split("/").pop() || "";
   const uploadSessionId = cardFileName.replace(/\.(webp|jpg)$/, "");
   const uploadSessionRef = /^[A-Za-z0-9_-]{8,64}$/.test(uploadSessionId)
     ? adminDb.collection("uploadSessions").doc(uploadSessionId)
     : null;
+
+  let verifiedBySession = false;
+  if (uploadSessionRef) {
+    const preSessionSnap = await uploadSessionRef.get();
+    if (preSessionSnap.exists) {
+      const sd = preSessionSnap.data() || {};
+      const uploadedList = Array.isArray(sd.uploadedPaths) ? (sd.uploadedPaths as string[]) : [];
+      if (
+        sd.ownerUid === userId &&
+        sd.kind === "card" &&
+        sd.status === "finalized" &&
+        sd.claimed !== true &&
+        uploadedList.includes(data.cardStoragePath)
+      ) {
+        verifiedBySession = true;
+      } else if (sd.ownerUid === userId && (sd.status === "cleaned" || sd.status === "cleaning" || sd.status === "cleanup_pending")) {
+        throw new ApiError(400, "CARD_SESSION_CLOSED", "Phiên tải ảnh thẻ đã bị hủy. Vui lòng tải lại ảnh thẻ.");
+      }
+    }
+  }
+
+  if (!verifiedBySession) {
+    const expectedMime = data.cardStoragePath.toLowerCase().endsWith(".jpg") ? "image/jpeg" : "image/webp";
+    try {
+      const meta = await getStorageObjectMetadata(data.cardStoragePath);
+      if (!meta.exists) {
+        throw new ApiError(400, "CARD_FILE_NOT_FOUND", "Không tìm thấy tệp ảnh thẻ trên hệ thống lưu trữ. Vui lòng tải lại ảnh.");
+      }
+      if (
+        meta.contentType !== expectedMime ||
+        !Number.isFinite(meta.sizeBytes) ||
+        meta.sizeBytes <= 0 ||
+        meta.sizeBytes > 10 * 1024 * 1024
+      ) {
+        throw new ApiError(400, "INVALID_CARD_FILE", "Ảnh thẻ phải là WebP/JPEG hợp lệ và dưới 10MB.");
+      }
+    } catch (storageErr) {
+      if (storageErr instanceof ApiError) throw storageErr;
+      console.error("Lỗi kiểm tra tệp thẻ trên Storage:", redactErrorMessage(storageErr));
+      throw new ApiError(503, "STORAGE_UNAVAILABLE", "Không thể xác minh tệp thẻ trên hệ thống lưu trữ. Vui lòng thử lại sau.");
+    }
+  }
+
+  // 8. Tính mã băm HMAC-SHA256 & tham chiếu
+  const verifRef = adminDb.collection("verifications").doc(userId);
+  const studentIdHash = computeStudentIdHash(data.schoolCode, data.studentId);
+  const hashLockRef = adminDb.collection("studentIdHashes").doc(studentIdHash);
 
   // 9. Transaction: Kiểm tra trạng thái và trùng thẻ sinh viên, lưu hồ sơ pending
   let previousCardPathToDelete: string | null = null;

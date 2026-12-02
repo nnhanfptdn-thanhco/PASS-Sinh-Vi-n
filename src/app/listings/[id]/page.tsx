@@ -31,9 +31,16 @@ export async function generateMetadata({
     const formattedPrice =
       listing.price === 0 ? "Tặng miễn phí" : `${listing.price.toLocaleString("vi-VN")} đ`;
 
+    const trimmedDesc = (listing.description || "").trim();
+    const seoDescription = trimmedDesc
+      ? trimmedDesc.length > 150
+        ? `${trimmedDesc.slice(0, 150)}...`
+        : trimmedDesc
+      : `${listing.title} - ${formattedPrice} tại ${listing.schoolName || "Chợ Pass Sinh Viên"}.`;
+
     return {
       title: `${listing.title} - ${formattedPrice}`,
-      description: `${listing.description.slice(0, 150)}...`,
+      description: seoDescription,
       openGraph: {
         title: `Pass đồ sinh viên: ${listing.title} - ${formattedPrice}`,
         description: `Đang pass tại ${listing.schoolName || "trường đại học"}. Nhấn để xem chi tiết và giữ chỗ ngay.`,

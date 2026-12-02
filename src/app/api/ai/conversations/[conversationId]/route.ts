@@ -128,6 +128,13 @@ export async function POST(
     if (!msgSnap.exists) {
       throw new ApiError(404, "AI_MESSAGE_NOT_FOUND", "Không tìm thấy tin nhắn NnhanAI.");
     }
+    if (msgSnap.data()?.role !== "assistant") {
+      throw new ApiError(
+        400,
+        "INVALID_FEEDBACK_TARGET",
+        "Chỉ có thể gửi đánh giá chất lượng cho phản hồi của NnhanAI."
+      );
+    }
 
     await msgRef.update({
       feedback: data.rating,

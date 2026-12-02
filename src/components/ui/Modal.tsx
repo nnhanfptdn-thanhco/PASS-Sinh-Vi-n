@@ -54,7 +54,7 @@ export function Modal({
       {/* Nội dung: Trượt từ dưới lên trên Mobile (Bottom Sheet), Căn giữa trên Desktop */}
       <div
         className={cn(
-          "w-full sm:max-w-lg max-h-[90vh] bg-surface rounded-t-2xl sm:rounded-2xl border border-surface-border shadow-elevated flex flex-col overflow-hidden animate-in slide-in-from-bottom sm:zoom-in-95 duration-200",
+          "w-full sm:max-w-lg max-h-[90dvh] bg-surface rounded-t-2xl sm:rounded-2xl border border-surface-border shadow-elevated flex flex-col overflow-hidden animate-in slide-in-from-bottom sm:zoom-in-95 duration-200 pb-[env(safe-area-inset-bottom,0px)] sm:pb-0",
           className
         )}
       >

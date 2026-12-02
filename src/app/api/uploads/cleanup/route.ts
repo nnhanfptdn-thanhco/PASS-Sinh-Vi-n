@@ -31,59 +31,75 @@ export const POST = withApi(async (req: NextRequest) => {
     customMessage: "Bạn gửi yêu cầu dọn ảnh nháp quá nhanh. Vui lòng thử lại sau.",
   });
 
+  const cleaningWholeSession = !data.paths || data.paths.length === 0;
   const sessionRef = adminDb.collection("uploadSessions").doc(data.sessionId);
-  const sessionSnap = await sessionRef.get();
-  if (!sessionSnap.exists) {
-    throw new ApiError(404, "UPLOAD_SESSION_NOT_FOUND", "Không tìm thấy phiên tải ảnh.");
-  }
 
-  const session = sessionSnap.data() || {};
-  if (session.ownerUid !== auth.uid && !auth.isAdmin) {
-    throw new ApiError(403, "SESSION_FORBIDDEN", "Bạn không có quyền dọn phiên tải ảnh này.");
-  }
+  // Chốt trạng thái trong transaction TRƯỚC khi xóa file để chống TOCTOU với /api/listings/create
+  const prep = await adminDb.runTransaction(async (tx) => {
+    const sessionSnap = await tx.get(sessionRef);
+    if (!sessionSnap.exists) {
+      throw new ApiError(404, "UPLOAD_SESSION_NOT_FOUND", "Không tìm thấy phiên tải ảnh.");
+    }
 
-  if (session.claimed === true || session.status === "claimed") {
-    throw new ApiError(
-      409,
-      "SESSION_ALREADY_CLAIMED",
-      "Ảnh của phiên này đã được gắn với bản ghi chính thức và không thể xóa theo luồng nháp."
-    );
-  }
+    const session = sessionSnap.data() || {};
+    if (session.ownerUid !== auth.uid && !auth.isAdmin) {
+      throw new ApiError(403, "SESSION_FORBIDDEN", "Bạn không có quyền dọn phiên tải ảnh này.");
+    }
 
-  // Bảo vệ bổ sung cho tin đăng: kiểm tra listing theo đúng ownerUid của session (kể cả khi Admin dọn hộ)
-  const sessionOwnerUid = String(session.ownerUid || auth.uid);
-  if (session.kind === "listing") {
-    const deterministicListingSnap = await adminDb
-      .collection("listings")
-      .doc(`${sessionOwnerUid}_${data.sessionId}`)
-      .get();
-    if (deterministicListingSnap.exists) {
+    if (session.claimed === true || session.status === "claimed") {
       throw new ApiError(
         409,
-        "LISTING_ALREADY_CREATED",
-        "Tin đăng tương ứng với bản nháp này đã tồn tại."
+        "SESSION_ALREADY_CLAIMED",
+        "Ảnh của phiên này đã được gắn với bản ghi chính thức và không thể xóa theo luồng nháp."
       );
     }
-  }
 
-  const allowedPaths = Array.isArray(session.allowedPaths)
-    ? (session.allowedPaths as string[])
-    : [];
-  const allowedSet = new Set(allowedPaths);
-
-  const targetPaths = data.paths && data.paths.length > 0
-    ? Array.from(new Set(data.paths))
-    : allowedPaths;
-
-  for (const path of targetPaths) {
-    if (!allowedSet.has(path)) {
-      throw new ApiError(
-        403,
-        "UPLOAD_PATH_NOT_ALLOWED",
-        "Đường dẫn ảnh không nằm trong phiên tải ảnh này."
-      );
+    const sessionOwnerUid = String(session.ownerUid || auth.uid);
+    if (session.kind === "listing") {
+      const deterministicListingRef = adminDb
+        .collection("listings")
+        .doc(`${sessionOwnerUid}_${data.sessionId}`);
+      const deterministicListingSnap = await tx.get(deterministicListingRef);
+      if (deterministicListingSnap.exists) {
+        throw new ApiError(
+          409,
+          "LISTING_ALREADY_CREATED",
+          "Tin đăng tương ứng với bản nháp này đã tồn tại."
+        );
+      }
     }
-  }
+
+    const allowedPaths = Array.isArray(session.allowedPaths)
+      ? (session.allowedPaths as string[])
+      : [];
+    const allowedSet = new Set(allowedPaths);
+
+    const targetPaths =
+      data.paths && data.paths.length > 0
+        ? Array.from(new Set(data.paths))
+        : allowedPaths;
+
+    for (const path of targetPaths) {
+      if (!allowedSet.has(path)) {
+        throw new ApiError(
+          403,
+          "UPLOAD_PATH_NOT_ALLOWED",
+          "Đường dẫn ảnh không nằm trong phiên tải ảnh này."
+        );
+      }
+    }
+
+    if (cleaningWholeSession) {
+      tx.update(sessionRef, {
+        status: "cleaning",
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+
+    return { sessionOwnerUid, targetPaths };
+  });
+
+  const { sessionOwnerUid, targetPaths } = prep;
 
   const deleted: string[] = [];
   const queued: string[] = [];
@@ -118,11 +134,11 @@ export const POST = withApi(async (req: NextRequest) => {
   }
 
   // Chỉ đóng session thành 'cleaned' khi caller chủ đích xóa toàn bộ phiên (không truyền paths cụ thể).
-  // Khi người dùng xóa 1 ảnh đơn lẻ trên bản nháp (/listings/new), giữ nguyên phiên mở để vẫn tải tiếp ảnh mới.
-  const cleaningWholeSession = !data.paths || data.paths.length === 0;
+  // Khi người dùng xóa 1 ảnh đơn lẻ trên bản nháp (/listings/new), giữ nguyên phiên mở và gỡ path đã xóa khỏi allowedPaths.
   if (cleaningWholeSession) {
     await sessionRef.update({
       status: queued.length > 0 ? "cleanup_pending" : "cleaned",
+      allowedPaths: [],
       uploadedPaths: [],
       actualBytes: 0,
       uploadedFileBytes: {},
@@ -133,7 +149,19 @@ export const POST = withApi(async (req: NextRequest) => {
       const curSnap = await tx.get(sessionRef);
       if (!curSnap.exists) return;
       const cur = curSnap.data() || {};
+      if (
+        cur.claimed === true ||
+        cur.status === "claimed" ||
+        cur.status === "cleaned" ||
+        cur.status === "cleaning" ||
+        cur.status === "cleanup_pending"
+      ) {
+        return;
+      }
       const deletedSet = new Set(deleted);
+      const remainingAllowed = (
+        Array.isArray(cur.allowedPaths) ? (cur.allowedPaths as string[]) : []
+      ).filter((p) => !deletedSet.has(p));
       const remainingUploaded = (
         Array.isArray(cur.uploadedPaths) ? (cur.uploadedPaths as string[]) : []
       ).filter((p) => !deletedSet.has(p));
@@ -149,6 +177,7 @@ export const POST = withApi(async (req: NextRequest) => {
         0
       );
       tx.update(sessionRef, {
+        allowedPaths: remainingAllowed,
         uploadedPaths: remainingUploaded,
         uploadedFileBytes: nextBytesMap,
         actualBytes: nextActualBytes,

@@ -135,12 +135,11 @@ export const POST = withApi(async (req: NextRequest) => {
   const userEmail = (token.email || "").toLowerCase();
   const isEmailVerified = Boolean(token.email_verified);
 
-  if (
-    userEmail &&
-    isEmailVerified &&
-    adminEmails.includes(userEmail) &&
-    token.admin !== true
-  ) {
+  const isBootstrapAdmin =
+    Boolean(userEmail && isEmailVerified && adminEmails.includes(userEmail));
+  const isEffectiveAdmin = token.admin === true || isBootstrapAdmin;
+
+  if (isBootstrapAdmin && token.admin !== true) {
     const currentAuthUser = await adminAuth.getUser(uid);
     const existingClaims = { ...(currentAuthUser.customClaims || {}) } as Record<string, unknown>;
     delete existingClaims.studentVerified;
@@ -152,8 +151,11 @@ export const POST = withApi(async (req: NextRequest) => {
       role: "admin",
     });
 
-    await adminDb.collection("verifications").doc(uid).set(
-      {
+    // Không ghi đè hồ sơ thẻ sinh viên thật nếu user đã nộp hồ sơ trước khi được thêm vào ADMIN_EMAILS
+    const existingVerifSnap = await adminDb.collection("verifications").doc(uid).get();
+    if (!existingVerifSnap.exists) {
+      await adminDb.collection("verifications").doc(uid).set({
+        userId: uid,
         uid,
         status: "approved",
         realName: token.name || "Quản trị viên",
@@ -162,9 +164,8 @@ export const POST = withApi(async (req: NextRequest) => {
         schoolName: "Ban Quản Trị Hệ Thống",
         approvedAt: FieldValue.serverTimestamp(),
         reviewerId: "system_bootstrap",
-      },
-      { merge: true }
-    );
+      });
+    }
 
     await adminDb.collection("users").doc(uid).set(
       {
@@ -180,19 +181,21 @@ export const POST = withApi(async (req: NextRequest) => {
       action: "BOOTSTRAP_ADMIN_CLAIM_GRANTED",
       targetUid: uid,
       targetEmail: userEmail,
+      timestamp: FieldValue.serverTimestamp(),
       grantedAt: FieldValue.serverTimestamp(),
       reason: "Configured in ADMIN_EMAILS environment variable",
     });
   }
 
-  // 3. Claims Reconciliation: Đồng bộ trạng thái xác minh sinh viên với Firestore
+  // 3. Claims Reconciliation: Đồng bộ trạng thái xác minh sinh viên với Firestore (bao gồm thu hồi claim cũ khi hồ sơ bị xóa/về pending)
   const verifDocRef = adminDb.collection("verifications").doc(uid);
   const verifSnap = await verifDocRef.get();
+  const hasVerifiedClaim = token.verified === true;
+  const hasLegacyClaim = "studentVerified" in (auth.claims || {});
+
   if (verifSnap.exists) {
     const vData = verifSnap.data()!;
     const isApproved = vData.status === "approved";
-    const hasVerifiedClaim = token.verified === true;
-    const hasLegacyClaim = "studentVerified" in (auth.claims || {});
 
     if (isApproved && (!hasVerifiedClaim || hasLegacyClaim || vData.claimsSyncPending)) {
       const synced = await setVerifiedClaim(uid, true);
@@ -200,11 +203,16 @@ export const POST = withApi(async (req: NextRequest) => {
         await verifDocRef.update({ claimsSyncPending: FieldValue.delete() }).catch(() => undefined);
         claimsChanged = true;
       }
-    } else if (!isApproved && (vData.status === "rejected" || vData.status === "expired") && (hasVerifiedClaim || hasLegacyClaim)) {
+    } else if (!isEffectiveAdmin && !isApproved && (hasVerifiedClaim || hasLegacyClaim)) {
       const synced = await setVerifiedClaim(uid, false);
       if (synced) {
         claimsChanged = true;
       }
+    }
+  } else if (!isEffectiveAdmin && (hasVerifiedClaim || hasLegacyClaim)) {
+    const synced = await setVerifiedClaim(uid, false);
+    if (synced) {
+      claimsChanged = true;
     }
   }
 

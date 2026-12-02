@@ -8,10 +8,13 @@
  *   npx tsx scripts/cleanup-base64.ts --apply  # Thực thi thực tế
  */
 
-import "dotenv/config";
+import dotenv from "dotenv";
+dotenv.config({ path: ".env.local" });
+dotenv.config();
 import * as crypto from "crypto";
 import { getApps, initializeApp, cert } from "firebase-admin/app";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
+import { normalizeVi } from "../src/lib/search/normalize";
 
 const applyChanges = process.argv.includes("--apply") && !process.argv.includes("--dry-run");
 
@@ -45,8 +48,8 @@ const app =
 
 const db = getFirestore(app);
 
-function computeTitleHash(title: string): string {
-  const normalized = title.trim().toLowerCase().replace(/\s+/g, " ");
+function computeTitleHash(title: string, titleNormalized?: string): string {
+  const normalized = (titleNormalized || normalizeVi(title)).trim().toLowerCase();
   return crypto.createHash("sha256").update(normalized).digest("hex").slice(0, 32);
 }
 
@@ -142,7 +145,7 @@ async function runCleanup() {
         },
         sellerId: (data.sellerId as string) || "",
         listingTitle: title,
-        titleHash: computeTitleHash(title),
+        titleHash: computeTitleHash(title, typeof data.titleNormalized === "string" ? data.titleNormalized : undefined),
       });
     }
   }

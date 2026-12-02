@@ -67,8 +67,12 @@ export const POST = withApi(async (req: NextRequest) => {
 
   const nowMs = Date.now();
   const listing = (listingSnap.data() || {}) as Record<string, unknown>;
-  const sellerId = String(listing.sellerId || "");
+  const sellerId = String(listing.sellerId || "").trim();
   const listingStatus = String(listing.status || "active");
+
+  if (!sellerId) {
+    throw new ApiError(404, "LISTING_NOT_FOUND", "Không tìm thấy thông tin người bán của món đồ.");
+  }
 
   if (sellerId === viewerId) {
     throw new ApiError(400, "CANNOT_VIEW_SELF", "Bạn là người bán của món đồ này.");
@@ -173,16 +177,8 @@ export const POST = withApi(async (req: NextRequest) => {
     }
   }
 
-  // 4. Tiêu thụ quota rate-limit SAU khi đã vượt qua cổng Option A
+  // 4. Tiêu thụ quota rate-limit SAU khi đã vượt qua cổng Option A (kiểm tra daily trước hourly để không đốt hourly khi đã chạm daily)
   if (!alreadyViewed && !isAdmin) {
-    await consumeRateLimit({
-      scope: "contact_view",
-      key: `${viewerId}_hourly`,
-      limit: 10,
-      windowSec: 3600,
-      customMessage:
-        "Bạn đã xem liên hệ 10 tin trong 1 giờ qua. Vui lòng quay lại sau nhằm bảo vệ quyền riêng tư của sinh viên.",
-    });
     await consumeRateLimit({
       scope: "contact_view",
       key: `${viewerId}_daily`,
@@ -191,19 +187,31 @@ export const POST = withApi(async (req: NextRequest) => {
       customMessage:
         "Bạn đã đạt giới hạn xem liên hệ tối đa 30 tin trong ngày hôm nay. Vui lòng quay lại vào ngày mai nhằm bảo vệ quyền riêng tư của sinh viên.",
     });
+    await consumeRateLimit({
+      scope: "contact_view",
+      key: `${viewerId}_hourly`,
+      limit: 10,
+      windowSec: 3600,
+      customMessage:
+        "Bạn đã xem liên hệ 10 tin trong 1 giờ qua. Vui lòng quay lại sau nhằm bảo vệ quyền riêng tư của sinh viên.",
+    });
   }
 
   // 5. Đọc nhất quán + Ghi nhận log trong Transaction để chống TOCTOU race với cancel/hide/expire
   const listingRef = adminDb.collection("listings").doc(listingId);
   const privateRef = adminDb.collection("listingsPrivate").doc(listingId);
   const sellerPrivateRef = adminDb.collection("usersPrivate").doc(sellerId);
+  const confirmedResRef = confirmedReservationId
+    ? adminDb.collection("reservations").doc(confirmedReservationId)
+    : null;
 
   const responsePayload = await adminDb.runTransaction(async (tx) => {
-    const [txListingSnap, txPrivateSnap, txSellerPrivateSnap, txLogSnap] = await Promise.all([
+    const [txListingSnap, txPrivateSnap, txSellerPrivateSnap, txLogSnap, txResSnap] = await Promise.all([
       tx.get(listingRef),
       tx.get(privateRef),
       tx.get(sellerPrivateRef),
       tx.get(logRef),
+      confirmedResRef ? tx.get(confirmedResRef) : Promise.resolve(null),
     ]);
 
     if (!txListingSnap.exists) {
@@ -232,6 +240,24 @@ export const POST = withApi(async (req: NextRequest) => {
           "RESERVATION_CONFIRMATION_REQUIRED",
           "Quyền xem thông tin liên hệ đã bị thu hồi hoặc giao dịch đã thay đổi trạng thái."
         );
+      }
+
+      if (txResSnap) {
+        const txResData = txResSnap.exists ? (txResSnap.data() as Record<string, unknown>) : null;
+        const txHoldMs = txResData ? parseExpiryMs(txResData.holdExpiresAt) : null;
+        if (
+          !txResData ||
+          txResData.status !== "confirmed" ||
+          txResData.buyerId !== viewerId ||
+          txHoldMs === null ||
+          txHoldMs <= txNowMs
+        ) {
+          throw new ApiError(
+            403,
+            "RESERVATION_CONFIRMATION_REQUIRED",
+            "Trạng thái xác nhận giữ chỗ đã thay đổi hoặc hết hạn."
+          );
+        }
       }
 
       if (txPrivate.confirmedUntil !== undefined && txPrivate.confirmedUntil !== null) {

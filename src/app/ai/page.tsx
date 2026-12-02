@@ -24,6 +24,7 @@ import { RequireAuth } from "@/components/auth/RequireAuth";
 import { Button } from "@/components/ui/Button";
 import { Badge } from "@/components/ui/Badge";
 import { authFetch } from "@/lib/firebase/client";
+import { extractApiError } from "@/lib/client/api-error";
 
 interface AICitation {
   kind: "listing" | "help";
@@ -68,6 +69,7 @@ function NnhanAIContent() {
   const [clearingAll, setClearingAll] = React.useState(false);
 
   const abortRef = React.useRef<AbortController | null>(null);
+  const selectSeqRef = React.useRef(0);
   const endRef = React.useRef<HTMLDivElement>(null);
 
   const loadConversations = React.useCallback(async () => {
@@ -76,9 +78,17 @@ function NnhanAIContent() {
     try {
       const res = await authFetch("/api/ai/conversations?limit=30");
       const json = await res.json().catch(() => null);
-      if (res.ok && Array.isArray(json?.items)) {
+      if (!res.ok) {
+        setGlobalError(
+          extractApiError(json, "Không thể tải lịch sử trò chuyện NnhanAI.", res.status)
+        );
+        return;
+      }
+      if (Array.isArray(json?.items)) {
         setConversations(json.items);
       }
+    } catch {
+      setGlobalError("Không thể kết nối máy chủ để tải lịch sử NnhanAI.");
     } finally {
       setLoadingHistory(false);
     }
@@ -107,6 +117,7 @@ function NnhanAIContent() {
   }, []);
 
   const handleSelectConversation = async (convId: string) => {
+    const seq = ++selectSeqRef.current;
     abortRef.current?.abort();
     abortRef.current = null;
     setIsStreaming(false);
@@ -116,11 +127,13 @@ function NnhanAIContent() {
     try {
       const res = await authFetch(`/api/ai/conversations/${encodeURIComponent(convId)}`);
       const json = await res.json().catch(() => null);
+      if (seq !== selectSeqRef.current) return;
       if (!res.ok) {
-        throw new Error(json?.error || "Không thể tải hội thoại NnhanAI.");
+        throw new Error(extractApiError(json, "Không thể tải hội thoại NnhanAI.", res.status));
       }
       setMessages(Array.isArray(json?.messages) ? json.messages : []);
     } catch (err: unknown) {
+      if (seq !== selectSeqRef.current) return;
       setGlobalError(err instanceof Error ? err.message : "Lỗi tải hội thoại.");
     }
   };
@@ -135,6 +148,7 @@ function NnhanAIContent() {
     const prompt = rawPrompt.trim();
     if (!prompt || isStreaming) return;
 
+    selectSeqRef.current += 1;
     setGlobalError(null);
     setInput("");
     setIsStreaming(true);
@@ -166,11 +180,14 @@ function NnhanAIContent() {
       const contentType = res.headers.get("content-type") || "";
       if (!res.ok) {
         const errJson = await res.json().catch(() => null);
-        throw new Error(errJson?.error || `Lỗi máy chủ (${res.status}). Vui lòng thử lại.`);
+        throw new Error(
+          extractApiError(errJson, "Không thể kết nối với NnhanAI.", res.status)
+        );
       }
 
       if (!contentType.includes("text/event-stream") || !res.body) {
         const json = await res.json();
+        if (controller.signal.aborted) return;
         if (json?.conversationId) setActiveConvId(json.conversationId);
         setMessages((prev) =>
           prev.map((m) =>
@@ -269,6 +286,9 @@ function NnhanAIContent() {
       await loadConversations();
     } catch (err: unknown) {
       const aborted = err instanceof DOMException && err.name === "AbortError";
+      if (aborted && abortRef.current !== controller) {
+        return;
+      }
       setMessages((prev) =>
         prev.map((m) =>
           m.id === tempAiId
@@ -285,38 +305,60 @@ function NnhanAIContent() {
         )
       );
     } finally {
-      abortRef.current = null;
-      setIsStreaming(false);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setIsStreaming(false);
+      }
     }
   };
 
   const handleFeedback = async (messageId: string, rating: "helpful" | "not_helpful") => {
     if (!activeConvId || messageId.startsWith("a_tmp_")) return;
+    const prevRating = messages.find((m) => m.id === messageId)?.feedback ?? null;
+    setGlobalError(null);
     setMessages((prev) =>
       prev.map((m) => (m.id === messageId ? { ...m, feedback: rating } : m))
     );
-    await authFetch(`/api/ai/conversations/${encodeURIComponent(activeConvId)}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ messageId, rating }),
-    }).catch(() => undefined);
+    try {
+      const res = await authFetch(`/api/ai/conversations/${encodeURIComponent(activeConvId)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messageId, rating }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(extractApiError(json, "Không thể gửi đánh giá phản hồi.", res.status));
+      }
+    } catch (err: unknown) {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === messageId ? { ...m, feedback: prevRating } : m))
+      );
+      setGlobalError(err instanceof Error ? err.message : "Không thể gửi đánh giá phản hồi.");
+    }
   };
 
   const handleClearAllHistory = async () => {
     if (!window.confirm("Xóa toàn bộ lịch sử trò chuyện NnhanAI? (Hội thoại với người mua/người bán vẫn được giữ nguyên.)")) {
       return;
     }
+    selectSeqRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
     setIsStreaming(false);
+    setGlobalError(null);
     setClearingAll(true);
     try {
       const res = await authFetch("/api/ai/conversations", { method: "DELETE" });
-      if (res.ok) {
-        setConversations([]);
-        setActiveConvId(null);
-        setMessages([]);
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        setGlobalError(extractApiError(json, "Không thể xóa lịch sử NnhanAI.", res.status));
+        return;
       }
+      setConversations([]);
+      setActiveConvId(null);
+      setMessages([]);
+    } catch {
+      setGlobalError("Lỗi kết nối máy chủ khi xóa lịch sử NnhanAI.");
     } finally {
       setClearingAll(false);
     }
@@ -363,17 +405,19 @@ function NnhanAIContent() {
 
   return (
     <div className="max-w-6xl mx-auto px-2 sm:px-4 py-3 sm:py-4">
-      <div className="bg-surface border border-surface-border rounded-2xl shadow-card overflow-hidden flex h-[calc(100dvh-148px)] md:h-[calc(100dvh-104px)] min-h-[460px] relative">
+      <div className="bg-surface border border-surface-border rounded-2xl shadow-card overflow-hidden flex h-[calc(100dvh-164px-env(safe-area-inset-bottom,0px))] md:h-[calc(100dvh-104px)] min-h-[280px] md:min-h-[460px] relative">
         {sidebarOpen && (
           <div
-            className="fixed inset-0 bg-black/40 z-10 md:hidden"
+            className="fixed inset-0 bg-black/40 z-[45] md:hidden"
             onClick={() => setSidebarOpen(false)}
           />
         )}
         {/* SIDEBAR LỊCH SỬ NNHANAI */}
         <aside
-          className={`w-72 border-r border-surface-border flex flex-col bg-surface z-20 ${
-            sidebarOpen ? "fixed inset-y-0 left-0 shadow-2xl pt-[env(safe-area-inset-top,0px)] pb-[env(safe-area-inset-bottom,0px)]" : "hidden md:flex"
+          className={`w-72 border-r border-surface-border flex flex-col bg-surface ${
+            sidebarOpen
+              ? "fixed inset-y-0 left-0 z-50 shadow-2xl pt-[env(safe-area-inset-top,0px)] pb-[env(safe-area-inset-bottom,0px)]"
+              : "hidden md:flex z-20"
           }`}
         >
           <div className="p-4 border-b border-surface-border flex items-center justify-between gap-2">
@@ -403,9 +447,11 @@ function NnhanAIContent() {
               className="w-full justify-start"
               leftIcon={<Plus className="w-4 h-4" />}
               onClick={() => {
+                selectSeqRef.current += 1;
                 abortRef.current?.abort();
                 abortRef.current = null;
                 setIsStreaming(false);
+                setGlobalError(null);
                 setActiveConvId(null);
                 setMessages([]);
                 setSidebarOpen(false);

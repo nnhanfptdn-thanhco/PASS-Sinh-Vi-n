@@ -54,22 +54,45 @@ function toMessageDTO(
   signedUrl: string | null = null,
   fallbackCreatedAtMs: number | null = null
 ): ChatMessageDTO {
+  const moderationStatus: "normal" | "flagged" | "removed" =
+    raw.moderationStatus === "flagged" || raw.moderationStatus === "removed"
+      ? raw.moderationStatus
+      : "normal";
+  const isRemoved = moderationStatus === "removed";
   return {
     id,
     senderId: String(raw.senderId || ""),
-    type: raw.type === "image" ? "image" : raw.type === "system" ? "system" : "text",
-    text: typeof raw.text === "string" ? raw.text : null,
-    attachmentPath: typeof raw.attachmentPath === "string" ? raw.attachmentPath : null,
-    attachmentUrl: signedUrl,
-    attachmentMimeType:
-      typeof raw.attachmentMimeType === "string" ? raw.attachmentMimeType : null,
-    attachmentSize: typeof raw.attachmentSize === "number" ? raw.attachmentSize : null,
+    type: isRemoved
+      ? "text"
+      : raw.type === "image"
+      ? "image"
+      : raw.type === "system"
+      ? "system"
+      : "text",
+    text: isRemoved
+      ? "[Tin nhắn đã bị ẩn bởi quản trị viên]"
+      : typeof raw.text === "string"
+      ? raw.text
+      : null,
+    attachmentPath: isRemoved
+      ? null
+      : typeof raw.attachmentPath === "string"
+      ? raw.attachmentPath
+      : null,
+    attachmentUrl: isRemoved ? null : signedUrl,
+    attachmentMimeType: isRemoved
+      ? null
+      : typeof raw.attachmentMimeType === "string"
+      ? raw.attachmentMimeType
+      : null,
+    attachmentSize: isRemoved
+      ? null
+      : typeof raw.attachmentSize === "number"
+      ? raw.attachmentSize
+      : null,
     createdAtMs: timestampToMs(raw.createdAt) ?? fallbackCreatedAtMs,
     clientMessageId: String(raw.clientMessageId || id),
-    moderationStatus:
-      raw.moderationStatus === "flagged" || raw.moderationStatus === "removed"
-        ? raw.moderationStatus
-        : "normal",
+    moderationStatus,
   };
 }
 
@@ -117,7 +140,8 @@ export async function GET(
     const items = await Promise.all(
       pageDocs.map(async (d) => {
         const raw = (d.data() || {}) as Record<string, unknown>;
-        const attPath = typeof raw.attachmentPath === "string" ? raw.attachmentPath : null;
+        const isRemoved = raw.moderationStatus === "removed";
+        const attPath = !isRemoved && typeof raw.attachmentPath === "string" ? raw.attachmentPath : null;
         const signedUrl = attPath ? await signChatAttachmentReadUrl(attPath) : null;
         return toMessageDTO(d.id, raw, signedUrl);
       })
@@ -266,6 +290,7 @@ export async function POST(
         );
       }
 
+      let verifiedAttachmentSize: number | null = null;
       if (data.type === "image") {
         if (!sessionSnap?.exists) {
           throw new ApiError(400, "UPLOAD_SESSION_NOT_FOUND", "Phiên upload ảnh không tồn tại.");
@@ -273,6 +298,10 @@ export async function POST(
         const sData = sessionSnap.data() || {};
         const allowed = Array.isArray(sData.allowedPaths) ? (sData.allowedPaths as string[]) : [];
         const uploaded = Array.isArray(sData.uploadedPaths) ? (sData.uploadedPaths as string[]) : [];
+        const uploadedFileBytes =
+          sData.uploadedFileBytes && typeof sData.uploadedFileBytes === "object"
+            ? (sData.uploadedFileBytes as Record<string, number>)
+            : {};
         const expiryMs = timestampToMs(sData.expiresAt);
         if (
           sData.ownerUid !== auth.uid ||
@@ -295,6 +324,11 @@ export async function POST(
             "Ảnh đính kèm chưa được xác minh hoàn tất trên Storage."
           );
         }
+        const recordedBytes = uploadedFileBytes[data.attachmentPath!];
+        verifiedAttachmentSize =
+          typeof recordedBytes === "number" && Number.isFinite(recordedBytes) && recordedBytes > 0
+            ? recordedBytes
+            : data.attachmentSize || null;
         tx.update(uploadSessionRef!, {
           claimed: true,
           status: "claimed",
@@ -309,7 +343,7 @@ export async function POST(
         text: data.text || null,
         attachmentPath: data.type === "image" ? data.attachmentPath || null : null,
         attachmentMimeType: data.type === "image" ? data.attachmentMimeType || "image/webp" : null,
-        attachmentSize: data.type === "image" ? data.attachmentSize || null : null,
+        attachmentSize: data.type === "image" ? verifiedAttachmentSize : null,
         createdAt: FieldValue.serverTimestamp(),
         editedAt: null,
         deletedAt: null,

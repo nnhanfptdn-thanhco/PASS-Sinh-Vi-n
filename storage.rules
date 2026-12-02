@@ -102,12 +102,12 @@ service firebase.storage {
       );
     }
 
-    // 3. Ảnh đại diện người dùng: hỗ trợ cả .webp và .jpg (cho Safari iOS/iPadOS), tối đa 2 Firestore calls
+    // 3. Ảnh đại diện người dùng: hỗ trợ cả .webp và .jpg (cho Safari iOS/iPadOS) & tên file theo sessionId, tối đa 2 Firestore calls
     match /public/avatars/{userId}/{fileName} {
       allow read: if true;
       allow create, update: if isOwner(userId)
         && isValidImage(2 * 1024 * 1024)
-        && fileName.matches('avatar\\.(webp|jpg)')
+        && fileName.matches('(avatar|[A-Za-z0-9_-]{8,64})\\.(webp|jpg)')
         && isApprovedVerification(userId)
         && hasValidUploadSession('avatar', 'public/avatars/' + userId + '/' + fileName);
       allow delete: if isAdmin() || (

@@ -4,7 +4,9 @@
  * Mặc định chạy --dry-run (chỉ mô phỏng & đếm); bắt buộc truyền --apply để ghi vào DB/Emulator.
  */
 
-import "dotenv/config";
+import dotenv from "dotenv";
+dotenv.config({ path: ".env.local" });
+dotenv.config();
 import { getApps, initializeApp, cert } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";

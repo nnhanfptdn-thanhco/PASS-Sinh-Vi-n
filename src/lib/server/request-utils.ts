@@ -30,11 +30,13 @@ export function rejectDuplicateQueryParams(
  * Lấy IP nguồn tin cậy từ hosting/proxy ingress thay vì tin mù header X-Forwarded-For đầu tiên do client tự chèn.
  */
 export function getTrustedClientIp(req: NextRequest): string {
+  const trustCustomProxyHeaders = process.env.TRUST_PROXY_HEADERS === "1";
   const rawCandidate =
     (req as NextRequest & { ip?: string }).ip ||
     req.headers.get("x-vercel-forwarded-for")?.split(",").pop()?.trim() ||
-    req.headers.get("cf-connecting-ip")?.trim() ||
-    req.headers.get("x-real-ip")?.trim() ||
+    (trustCustomProxyHeaders
+      ? req.headers.get("cf-connecting-ip")?.trim() || req.headers.get("x-real-ip")?.trim()
+      : null) ||
     req.headers.get("x-forwarded-for")?.split(",").pop()?.trim() ||
     "anonymous";
 

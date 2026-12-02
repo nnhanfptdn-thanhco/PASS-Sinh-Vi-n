@@ -124,6 +124,7 @@ export const POST = withApi(async (req: NextRequest) => {
     const resCol = adminDb.collection("reservations");
 
     let otherPendingSnap: QuerySnapshot<DocumentData> | null = null;
+    const otherPendingBuyerStatSnaps: Map<string, FirebaseFirestore.DocumentSnapshot> = new Map();
     let waitlistedSnap: QuerySnapshot<DocumentData> | null = null;
     let buyerPendingDelSnap: FirebaseFirestore.DocumentSnapshot | null = null;
     let sellerListingStatSnap: FirebaseFirestore.DocumentSnapshot | null = null;
@@ -143,6 +144,23 @@ export const POST = withApi(async (req: NextRequest) => {
       ]);
       otherPendingSnap = otherPending;
       buyerPendingDelSnap = buyerDelSnap;
+
+      const otherBuyerIds = Array.from(
+        new Set(
+          otherPending.docs
+            .filter((d) => d.id !== reservationId)
+            .map((d) => d.data().buyerId as string)
+            .filter((uid) => Boolean(uid) && uid !== buyerId)
+        )
+      );
+      if (otherBuyerIds.length > 0) {
+        const statSnaps = await Promise.all(
+          otherBuyerIds.map((uid) => transaction.get(userReservationStatsRef(uid)))
+        );
+        otherBuyerIds.forEach((uid, idx) => {
+          otherPendingBuyerStatSnaps.set(uid, statSnaps[idx]);
+        });
+      }
     }
 
     const shouldCheckWaitlist =
@@ -151,13 +169,14 @@ export const POST = withApi(async (req: NextRequest) => {
       (action === "reject" && currentResStatus === "pending");
 
     if (shouldCheckWaitlist) {
+      const listingIsExpired = isPastDeadline(passDeadline);
       const reads: Array<Promise<unknown>> = [
         transaction.get(
           resCol
             .where("listingId", "==", listingId)
             .where("status", "==", "waitlisted")
             .orderBy("createdAt", "asc")
-            .limit(1)
+            .limit(listingIsExpired ? 50 : 1)
         ),
       ];
       const mayExpireReservedListing =
@@ -177,7 +196,7 @@ export const POST = withApi(async (req: NextRequest) => {
         sellerTitleLockSnap = (sLockSnap as FirebaseFirestore.DocumentSnapshot) || null;
       }
 
-      if (!waitlistedSnap.empty) {
+      if (!listingIsExpired && !waitlistedSnap.empty) {
         const nextBuyerId = waitlistedSnap.docs[0].data().buyerId as string;
         if (nextBuyerId && nextBuyerId !== buyerId) {
           waitlistedStatRefs.set(
@@ -299,9 +318,16 @@ export const POST = withApi(async (req: NextRequest) => {
 
             const otherBuyerId = doc.data().buyerId as string | undefined;
             if (otherBuyerId && otherBuyerId !== buyerId) {
+              const otherStatSnap = otherPendingBuyerStatSnaps.get(otherBuyerId);
+              const otherPrevPending = otherStatSnap?.exists
+                ? Math.max(0, Number(otherStatSnap.data()?.pendingCount ?? 0))
+                : 0;
               transaction.set(
                 userReservationStatsRef(otherBuyerId),
-                { pendingCount: FieldValue.increment(-1), updatedAt: FieldValue.serverTimestamp() },
+                {
+                  pendingCount: Math.max(0, otherPrevPending - 1),
+                  updatedAt: FieldValue.serverTimestamp(),
+                },
                 { merge: true }
               );
             }
@@ -374,9 +400,10 @@ export const POST = withApi(async (req: NextRequest) => {
       transaction.delete(buyerActiveLockRef);
 
       if (currentResStatus === "pending") {
+        const listingExpiredOnReject = isPastDeadline(passDeadline);
         const shouldPromoteWaitlisted =
           currentListingStatus === "active" &&
-          !isPastDeadline(passDeadline) &&
+          !listingExpiredOnReject &&
           waitlistedSnap &&
           !waitlistedSnap.empty;
 
@@ -425,6 +452,31 @@ export const POST = withApi(async (req: NextRequest) => {
             read: false,
             createdAt: FieldValue.serverTimestamp(),
           });
+        } else if (listingExpiredOnReject && waitlistedSnap && !waitlistedSnap.empty) {
+          for (const wDoc of waitlistedSnap.docs) {
+            const wBuyerId = wDoc.data().buyerId as string | undefined;
+            transaction.update(wDoc.ref, {
+              status: "cancelled",
+              cancelledBy: "system",
+              cancelReason: "Tin đăng đã quá hạn pass đồ",
+              cancelledAt: FieldValue.serverTimestamp(),
+              expiresAt: FieldValue.delete(),
+              holdExpiresAt: FieldValue.delete(),
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+            if (wBuyerId) {
+              transaction.delete(activeReservationLockRef(listingId, wBuyerId));
+              transaction.set(adminDb.collection("notifications").doc(), {
+                userId: wBuyerId,
+                type: "reservation_cancelled",
+                title: "Yêu cầu giữ chỗ đã bị hủy",
+                body: `Tin đăng "${listingData.title}" đã quá hạn pass đồ nên yêu cầu chờ của bạn đã được hủy tự động.`,
+                targetId: wDoc.id,
+                read: false,
+                createdAt: FieldValue.serverTimestamp(),
+              });
+            }
+          }
         }
       }
 
@@ -474,9 +526,10 @@ export const POST = withApi(async (req: NextRequest) => {
         transaction.delete(buyerActiveLockRef);
 
         if (currentResStatus === "pending") {
+          const listingExpiredOnCancel = isPastDeadline(passDeadline);
           const shouldPromoteWaitlisted =
             currentListingStatus === "active" &&
-            !isPastDeadline(passDeadline) &&
+            !listingExpiredOnCancel &&
             waitlistedSnap &&
             !waitlistedSnap.empty;
 
@@ -524,6 +577,31 @@ export const POST = withApi(async (req: NextRequest) => {
               read: false,
               createdAt: FieldValue.serverTimestamp(),
             });
+          } else if (listingExpiredOnCancel && waitlistedSnap && !waitlistedSnap.empty) {
+            for (const wDoc of waitlistedSnap.docs) {
+              const wBuyerId = wDoc.data().buyerId as string | undefined;
+              transaction.update(wDoc.ref, {
+                status: "cancelled",
+                cancelledBy: "system",
+                cancelReason: "Tin đăng đã quá hạn pass đồ",
+                cancelledAt: FieldValue.serverTimestamp(),
+                expiresAt: FieldValue.delete(),
+                holdExpiresAt: FieldValue.delete(),
+                updatedAt: FieldValue.serverTimestamp(),
+              });
+              if (wBuyerId) {
+                transaction.delete(activeReservationLockRef(listingId, wBuyerId));
+                transaction.set(adminDb.collection("notifications").doc(), {
+                  userId: wBuyerId,
+                  type: "reservation_cancelled",
+                  title: "Yêu cầu giữ chỗ đã bị hủy",
+                  body: `Tin đăng "${listingData.title}" đã quá hạn pass đồ nên yêu cầu chờ của bạn đã được hủy tự động.`,
+                  targetId: wDoc.id,
+                  read: false,
+                  createdAt: FieldValue.serverTimestamp(),
+                });
+              }
+            }
           }
         }
 
@@ -669,17 +747,29 @@ export const POST = withApi(async (req: NextRequest) => {
             createdAt: FieldValue.serverTimestamp(),
           });
         } else if (isExpired && waitlistedSnap && !waitlistedSnap.empty) {
-          const nextReq = waitlistedSnap.docs[0];
-          const nextBuyerId = nextReq.data().buyerId as string;
-          transaction.update(nextReq.ref, {
-            status: "cancelled",
-            cancelledBy: "system",
-            cancelReason: "Tin đăng đã quá hạn pass đồ",
-            cancelledAt: FieldValue.serverTimestamp(),
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-          if (nextBuyerId) {
-            transaction.delete(activeReservationLockRef(listingId, nextBuyerId));
+          for (const wDoc of waitlistedSnap.docs) {
+            const wBuyerId = wDoc.data().buyerId as string | undefined;
+            transaction.update(wDoc.ref, {
+              status: "cancelled",
+              cancelledBy: "system",
+              cancelReason: "Tin đăng đã quá hạn pass đồ",
+              cancelledAt: FieldValue.serverTimestamp(),
+              expiresAt: FieldValue.delete(),
+              holdExpiresAt: FieldValue.delete(),
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+            if (wBuyerId) {
+              transaction.delete(activeReservationLockRef(listingId, wBuyerId));
+              transaction.set(adminDb.collection("notifications").doc(), {
+                userId: wBuyerId,
+                type: "reservation_cancelled",
+                title: "Yêu cầu giữ chỗ đã bị hủy",
+                body: `Tin đăng "${listingData.title}" đã quá hạn pass đồ nên yêu cầu chờ của bạn đã được hủy tự động.`,
+                targetId: wDoc.id,
+                read: false,
+                createdAt: FieldValue.serverTimestamp(),
+              });
+            }
           }
         }
       }
@@ -729,6 +819,14 @@ export const POST = withApi(async (req: NextRequest) => {
           409,
           "INVALID_STATUS",
           "Chỉ có thể ghi nhận vắng mặt đối với giao dịch đã xác nhận giữ chỗ."
+        );
+      }
+
+      if (privateSnap.data()?.confirmedBuyerId !== buyerId) {
+        throw new ApiError(
+          409,
+          "BUYER_MISMATCH",
+          "Người mua đã xác nhận không khớp với yêu cầu giữ chỗ này."
         );
       }
 
@@ -848,17 +946,29 @@ export const POST = withApi(async (req: NextRequest) => {
           createdAt: FieldValue.serverTimestamp(),
         });
       } else if (isExpiredOnNoShow && waitlistedSnap && !waitlistedSnap.empty) {
-        const nextReq = waitlistedSnap.docs[0];
-        const nextBuyerId = nextReq.data().buyerId as string;
-        transaction.update(nextReq.ref, {
-          status: "cancelled",
-          cancelledBy: "system",
-          cancelReason: "Tin đăng đã quá hạn pass đồ",
-          cancelledAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-        if (nextBuyerId) {
-          transaction.delete(activeReservationLockRef(listingId, nextBuyerId));
+        for (const wDoc of waitlistedSnap.docs) {
+          const wBuyerId = wDoc.data().buyerId as string | undefined;
+          transaction.update(wDoc.ref, {
+            status: "cancelled",
+            cancelledBy: "system",
+            cancelReason: "Tin đăng đã quá hạn pass đồ",
+            cancelledAt: FieldValue.serverTimestamp(),
+            expiresAt: FieldValue.delete(),
+            holdExpiresAt: FieldValue.delete(),
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+          if (wBuyerId) {
+            transaction.delete(activeReservationLockRef(listingId, wBuyerId));
+            transaction.set(adminDb.collection("notifications").doc(), {
+              userId: wBuyerId,
+              type: "reservation_cancelled",
+              title: "Yêu cầu giữ chỗ đã bị hủy",
+              body: `Tin đăng "${listingData.title}" đã quá hạn pass đồ nên yêu cầu chờ của bạn đã được hủy tự động.`,
+              targetId: wDoc.id,
+              read: false,
+              createdAt: FieldValue.serverTimestamp(),
+            });
+          }
         }
       }
 
@@ -969,7 +1079,7 @@ export const POST = withApi(async (req: NextRequest) => {
         type: "complete",
         listingId,
         listingTitle: String(listingData.title || ""),
-        titleNormalized: String(listingData.titleNormalized || ""),
+        titleNormalized,
         sellerId,
         previousStatus: currentListingStatus,
         finalStatus: "sold",

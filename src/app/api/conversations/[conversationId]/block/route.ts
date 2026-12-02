@@ -41,23 +41,25 @@ export async function POST(
     });
 
     if (data.action === "block") {
-      await adminDb.runTransaction(async (tx) => {
+      const nextStatus = await adminDb.runTransaction(async (tx) => {
         const snap = await tx.get(convRef);
         if (!snap.exists) {
           throw new ApiError(404, "CONVERSATION_NOT_FOUND", "Không tìm thấy hội thoại.");
         }
         const cur = snap.data() || {};
+        const computedStatus = cur.status === "closed" ? "closed" : "blocked";
         tx.update(convRef, {
-          status: cur.status === "closed" ? "closed" : "blocked",
+          status: computedStatus,
           [`blockedBy.${auth.uid}`]: true,
           updatedAt: FieldValue.serverTimestamp(),
         });
+        return computedStatus;
       });
 
       return withNoStore(
         NextResponse.json({
           success: true,
-          status: "blocked",
+          status: nextStatus,
           message:
             "Đã chặn cuộc trò chuyện này. Lịch sử tin nhắn vẫn được bảo toàn nguyên vẹn để làm bằng chứng đối chiếu nếu cần.",
         })

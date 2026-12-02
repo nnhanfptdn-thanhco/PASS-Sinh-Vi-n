@@ -207,6 +207,7 @@ export const GET = withApi(async (req: NextRequest) => {
     userPrivateDoc,
     verifDoc,
     listingsSnap,
+    listingsPrivateSnap,
     buyerResSnap,
     sellerResSnap,
     sentReviewsSnap,
@@ -219,6 +220,9 @@ export const GET = withApi(async (req: NextRequest) => {
     adminDb.collection("usersPrivate").doc(userId).get(),
     adminDb.collection("verifications").doc(userId).get(),
     adminDb.collection("listings").where("sellerId", "==", userId).get(),
+    Promise.resolve()
+      .then(() => adminDb.collection("listingsPrivate").where("sellerId", "==", userId).get())
+      .catch(() => null),
     adminDb.collection("reservations").where("buyerId", "==", userId).get(),
     adminDb.collection("reservations").where("sellerId", "==", userId).get(),
     adminDb.collection("reviews").where("reviewerId", "==", userId).get(),
@@ -313,6 +317,14 @@ export const GET = withApi(async (req: NextRequest) => {
         }
       : null,
     myListings: listingsSnap.docs.map((d) => ({ id: d.id, ...d.data() })),
+    myListingsPrivate: (listingsPrivateSnap?.docs || []).map((d) => {
+      const p = d.data() || {};
+      return {
+        listingId: d.id,
+        exactAddress: p.exactAddress ?? null,
+        detailedSchedule: p.detailedSchedule ?? null,
+      };
+    }),
     myReservationsAsBuyer: buyerResSnap.docs.map((d) => ({ id: d.id, ...d.data() })),
     myReservationsAsSeller: sellerResSnap.docs.map((d) => ({ id: d.id, ...d.data() })),
     reviewsWritten: sentReviewsSnap.docs.map((d) => ({ id: d.id, ...d.data() })),

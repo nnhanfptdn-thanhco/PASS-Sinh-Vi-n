@@ -38,7 +38,7 @@ const aiChatSchema = z
   })
   .strict();
 
-async function consumeDailyAIQuota(uid: string, estimatedInputTokens: number): Promise<void> {
+async function consumeDailyAIQuota(uid: string, estimatedInputTokens: number): Promise<string> {
   const dateStr = todayVN();
   const quotaRef = adminDb.collection("userAiQuotas").doc(`${uid}_${dateStr}`);
 
@@ -77,6 +77,7 @@ async function consumeDailyAIQuota(uid: string, estimatedInputTokens: number): P
         { merge: true }
       );
     });
+    return dateStr;
   } catch (err: unknown) {
     if (err instanceof ApiError) throw err;
     throw new ApiError(
@@ -87,14 +88,16 @@ async function consumeDailyAIQuota(uid: string, estimatedInputTokens: number): P
   }
 }
 
-async function addTokenUsage(uid: string, outputTokens: number): Promise<void> {
-  if (outputTokens <= 0) return;
-  const dateStr = todayVN();
+async function addTokenUsage(uid: string, extraTokens: number, dateStr: string): Promise<void> {
+  if (extraTokens <= 0) return;
   const quotaRef = adminDb.collection("userAiQuotas").doc(`${uid}_${dateStr}`);
   await quotaRef
     .set(
       {
-        tokensUsed: FieldValue.increment(outputTokens),
+        uid,
+        date: dateStr,
+        tokensUsed: FieldValue.increment(extraTokens),
+        expiresAt: new Date(Date.now() + 3 * 24 * 3600 * 1000),
         updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
@@ -147,14 +150,18 @@ export const POST = withApi(async (req: NextRequest) => {
       .reverse();
   }
 
-  // 3. Daily AI quota (chỉ trừ sau khi conversationId hợp lệ)
-  const estPromptTokens = Math.ceil(data.message.length / 3);
-  await consumeDailyAIQuota(uid, estPromptTokens);
+  // 3. Daily AI quota (chỉ trừ sau khi conversationId hợp lệ; ước lượng đầy đủ system prompt + lịch sử + câu hỏi)
+  const historyChars = history.reduce((sum, item) => sum + item.text.length, 0);
+  const estPromptTokens = Math.ceil(
+    (NNHANAI_SYSTEM_PROMPT.length + historyChars + data.message.length) / 3
+  );
+  const quotaDateStr = await consumeDailyAIQuota(uid, estPromptTokens);
 
   // 4. Pre-guardrail: từ chối ngay yêu cầu đọc SĐT/Zalo/exactAddress/MSSV/keys/chat riêng tư
   const guardrail = checkPrivateOrSecretRequest(data.message);
 
   let finalReplyText = "";
+  let contextTokensEstimate = 0;
   let citations: Array<{ kind: "listing" | "help"; id: string; title: string; url: string }> = [];
   let providerMeta = {
     providerName: "guardrail",
@@ -174,6 +181,7 @@ export const POST = withApi(async (req: NextRequest) => {
       listings: retrieved.listings,
       helpDocs: retrieved.helpDocs,
     });
+    contextTokensEstimate = Math.ceil(contextBlock.length / 3);
 
     if (!data.stream) {
       const provider = getAIProvider();
@@ -290,7 +298,7 @@ export const POST = withApi(async (req: NextRequest) => {
             await batch.commit();
 
             const outTokens = result.outputTokensEstimate ?? Math.ceil(safeFull.length / 3);
-            await addTokenUsage(uid, outTokens);
+            await addTokenUsage(uid, contextTokensEstimate + outTokens, quotaDateStr);
 
             safeEnqueue("done", {
               conversationId: convId,
@@ -373,7 +381,7 @@ export const POST = withApi(async (req: NextRequest) => {
     createdAt: aiTs,
   });
   await batch.commit();
-  await addTokenUsage(uid, providerMeta.outputTokensEstimate);
+  await addTokenUsage(uid, contextTokensEstimate + providerMeta.outputTokensEstimate, quotaDateStr);
 
   return withNoStore(
     NextResponse.json({

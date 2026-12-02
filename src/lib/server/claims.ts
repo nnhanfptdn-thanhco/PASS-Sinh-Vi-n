@@ -25,7 +25,7 @@ export async function enqueueClaimsSyncJob(params: {
     await adminDb.runTransaction(async (tx) => {
       const snap = await tx.get(jobRef);
       const prev = snap.exists ? snap.data() || {} : {};
-      const attempts = typeof prev.attempts === "number" ? prev.attempts + 1 : 0;
+      const attempts = typeof prev.attempts === "number" ? prev.attempts + 1 : 1;
       const deadLetter = attempts >= 5;
 
       tx.set(
@@ -76,6 +76,7 @@ export async function setVerifiedClaim(uid: string, verified: boolean): Promise<
     const isAdmin = hasAdminClaim(claims) || isEmailAdmin;
 
     const hasLegacyClaim = "studentVerified" in claims;
+    const hadVerified = claims.verified === true || hasLegacyClaim;
     const needsClaimUpdate =
       claims.verified !== verified ||
       hasLegacyClaim ||
@@ -92,7 +93,9 @@ export async function setVerifiedClaim(uid: string, verified: boolean): Promise<
       await adminAuth.setCustomUserClaims(uid, claims);
     }
 
-    if (!verified) {
+    // Chỉ thu hồi refresh token khi thật sự hạ quyền từ đã xác minh -> chưa xác minh
+    // (không đá đăng xuất sinh viên mới nộp thẻ bị từ chối ảnh mờ)
+    if (!verified && hadVerified) {
       await adminAuth.revokeRefreshTokens(uid);
     }
 

@@ -48,6 +48,35 @@ export const POST = withApi(async (req: NextRequest) => {
   const otherUserData = (otherUserSnap.data() || {}) as Record<string, unknown>;
   const otherAccountStatus = String(otherUserData.accountStatus || "active");
   const otherDeletionState = String(otherUserData.deletionState || "");
+
+  // 2.5. Kiểm tra hội thoại đã tồn tại TRƯỚC khi kiểm tra trạng thái active của tin đăng
+  // để người mua/người bán luôn mở lại được lịch sử hội thoại cũ kể cả khi tin đã bán hoặc hết hạn
+  const sortedUids = [uid, otherUserId].sort();
+  const convId = buildCanonicalConversationId(sortedUids[0], sortedUids[1], listingId);
+  const convRef = adminDb.collection("conversations").doc(convId);
+  const partnerSummary = toPublicPartnerSummary(otherUserId, otherUserData);
+
+  const existingConvSnap = await convRef.get();
+  if (existingConvSnap.exists) {
+    const dto = toConversationDTO(
+      convId,
+      (existingConvSnap.data() || {}) as Record<string, unknown>,
+      uid,
+      partnerSummary
+    );
+    return withNoStore(
+      NextResponse.json(
+        {
+          success: true,
+          conversationId: convId,
+          isNew: false,
+          conversation: dto,
+        },
+        { status: 200 }
+      )
+    );
+  }
+
   if (
     otherPendingDelSnap.exists ||
     otherAccountStatus !== "active" ||
@@ -132,35 +161,7 @@ export const POST = withApi(async (req: NextRequest) => {
     }
   }
 
-  // 4. ID canonical xác định chống va chạm
-  const sortedUids = [uid, otherUserId].sort();
-  const convId = buildCanonicalConversationId(sortedUids[0], sortedUids[1], listingId);
-  const convRef = adminDb.collection("conversations").doc(convId);
-  const partnerSummary = toPublicPartnerSummary(otherUserId, otherUserData);
-
-  // Kiểm tra tồn tại trước khi tiêu quota rate limit (F21)
-  const existingConvSnap = await convRef.get();
-  if (existingConvSnap.exists) {
-    const dto = toConversationDTO(
-      convId,
-      (existingConvSnap.data() || {}) as Record<string, unknown>,
-      uid,
-      partnerSummary
-    );
-    return withNoStore(
-      NextResponse.json(
-        {
-          success: true,
-          conversationId: convId,
-          isNew: false,
-          conversation: dto,
-        },
-        { status: 200 }
-      )
-    );
-  }
-
-  // 5. Rate limit: 20 hội thoại mới / ngày / uid
+  // 4. Rate limit: 20 hội thoại mới / ngày / uid
   await consumeRateLimit({
     scope: "create_conversation",
     key: uid,
@@ -169,7 +170,9 @@ export const POST = withApi(async (req: NextRequest) => {
     customMessage: "Bạn đã mở 20 cuộc trò chuyện mới hôm nay. Vui lòng quay lại vào ngày mai.",
   });
 
-  // 6. Transaction: Tạo hội thoại mới theo schema chuẩn D4
+  const nowMs = Date.now();
+
+  // 5. Transaction: Tạo hội thoại mới theo schema chuẩn D4
   const txResult = await adminDb.runTransaction(async (transaction) => {
     const snap = await transaction.get(convRef);
     if (snap.exists) {
@@ -205,7 +208,14 @@ export const POST = withApi(async (req: NextRequest) => {
     };
 
     transaction.set(convRef, newConv);
-    return { isNew: true, raw: newConv };
+    return {
+      isNew: true,
+      raw: {
+        ...newConv,
+        createdAt: new Date(nowMs),
+        updatedAt: new Date(nowMs),
+      },
+    };
   });
 
   const dto = toConversationDTO(convId, txResult.raw, uid, partnerSummary);

@@ -41,41 +41,89 @@ export function appealPendingLockRef(userId: string, targetType: string, targetI
 }
 
 export interface ReconcileReport {
+  truncated: boolean;
   sellerListingMismatches: Array<{ uid: string; stored: number; actual: number }>;
   listingReservationMismatches: Array<{ listingId: string; stored: number; actual: number }>;
   userReservationMismatches: Array<{ uid: string; stored: number; actual: number }>;
 }
 
+async function fetchPaginatedDocs(
+  baseQuery: FirebaseFirestore.Query<FirebaseFirestore.DocumentData>,
+  maxDocs: number,
+  pageSize = 500
+): Promise<{
+  docs: FirebaseFirestore.QueryDocumentSnapshot<FirebaseFirestore.DocumentData>[];
+  truncated: boolean;
+}> {
+  const allDocs: FirebaseFirestore.QueryDocumentSnapshot<FirebaseFirestore.DocumentData>[] = [];
+  let cursor: FirebaseFirestore.QueryDocumentSnapshot<FirebaseFirestore.DocumentData> | null = null;
+
+  while (allDocs.length < maxDocs) {
+    const remaining = maxDocs - allDocs.length;
+    const take = Math.min(pageSize, remaining + 1);
+    let q = baseQuery.limit(take);
+    if (cursor) {
+      q = q.startAfter(cursor);
+    }
+    const snap = await q.get();
+    if (snap.empty) {
+      return { docs: allDocs, truncated: false };
+    }
+    if (allDocs.length + snap.docs.length > maxDocs) {
+      allDocs.push(...snap.docs.slice(0, remaining));
+      return { docs: allDocs, truncated: true };
+    }
+    allDocs.push(...snap.docs);
+    if (snap.docs.length < take) {
+      return { docs: allDocs, truncated: false };
+    }
+    cursor = snap.docs[snap.docs.length - 1];
+  }
+
+  return { docs: allDocs, truncated: true };
+}
+
 /**
  * Đối chiếu và hiệu chỉnh các bộ đếm aggregate so với dữ liệu gốc (chạy qua ops/cron hoặc kiểm thử).
+ * Tự phân trang và hủy ghi sửa (abort applyFix) nếu tập dữ liệu bị cắt bởi maxDocs để tránh ghi số 0 sai lệch.
  */
 export async function reconcileReservationAndListingStats(
   applyFix = false,
   maxDocs = 5000
 ): Promise<ReconcileReport> {
   const report: ReconcileReport = {
+    truncated: false,
     sellerListingMismatches: [],
     listingReservationMismatches: [],
     userReservationMismatches: [],
   };
 
-  const [activeListingsSnap, pendingResSnap, sellerStatsSnap, listingResStatsSnap, userResStatsSnap] =
+  const [activeListingsRes, pendingResRes, sellerStatsRes, listingResStatsRes, userResStatsRes] =
     await Promise.all([
-      adminDb.collection("listings").where("status", "in", ["active", "reserved"]).limit(maxDocs).get(),
-      adminDb.collection("reservations").where("status", "==", "pending").limit(maxDocs).get(),
-      adminDb.collection("sellerListingStats").limit(maxDocs).get(),
-      adminDb.collection("listingReservationStats").limit(maxDocs).get(),
-      adminDb.collection("userReservationStats").limit(maxDocs).get(),
+      fetchPaginatedDocs(adminDb.collection("listings").where("status", "in", ["active", "reserved"]), maxDocs),
+      fetchPaginatedDocs(adminDb.collection("reservations").where("status", "==", "pending"), maxDocs),
+      fetchPaginatedDocs(adminDb.collection("sellerListingStats"), maxDocs),
+      fetchPaginatedDocs(adminDb.collection("listingReservationStats"), maxDocs),
+      fetchPaginatedDocs(adminDb.collection("userReservationStats"), maxDocs),
     ]);
 
+  report.truncated =
+    activeListingsRes.truncated ||
+    pendingResRes.truncated ||
+    sellerStatsRes.truncated ||
+    listingResStatsRes.truncated ||
+    userResStatsRes.truncated;
+
+  const safeApplyFix = applyFix && !report.truncated;
+
   const actualSellerCounts = new Map<string, number>();
-  for (const doc of activeListingsSnap.docs) {
+  for (const doc of activeListingsRes.docs) {
     const sellerId = doc.data().sellerId as string;
     if (sellerId) actualSellerCounts.set(sellerId, (actualSellerCounts.get(sellerId) || 0) + 1);
   }
 
   const storedSellerMap = new Map<string, number>();
-  for (const d of sellerStatsSnap.docs) {
+  for (const d of sellerStatsRes.docs) {
     storedSellerMap.set(d.id, Number(d.data()?.activeCount ?? 0));
   }
 
@@ -88,7 +136,7 @@ export async function reconcileReservationAndListingStats(
     const actual = actualSellerCounts.get(uid) ?? 0;
     if (stored !== actual) {
       report.sellerListingMismatches.push({ uid, stored, actual });
-      if (applyFix) {
+      if (safeApplyFix) {
         await sellerListingStatsRef(uid).set({ activeCount: actual, reconciledAt: new Date() }, { merge: true });
       }
     }
@@ -96,7 +144,7 @@ export async function reconcileReservationAndListingStats(
 
   const actualListingPending = new Map<string, number>();
   const actualUserPending = new Map<string, number>();
-  for (const doc of pendingResSnap.docs) {
+  for (const doc of pendingResRes.docs) {
     const data = doc.data();
     if (data.listingId) {
       actualListingPending.set(data.listingId, (actualListingPending.get(data.listingId) || 0) + 1);
@@ -107,7 +155,7 @@ export async function reconcileReservationAndListingStats(
   }
 
   const storedListingMap = new Map<string, number>();
-  for (const d of listingResStatsSnap.docs) {
+  for (const d of listingResStatsRes.docs) {
     storedListingMap.set(d.id, Number(d.data()?.pendingCount ?? 0));
   }
   const allListingIds = new Set<string>([
@@ -119,7 +167,7 @@ export async function reconcileReservationAndListingStats(
     const actual = actualListingPending.get(listingId) ?? 0;
     if (stored !== actual) {
       report.listingReservationMismatches.push({ listingId, stored, actual });
-      if (applyFix) {
+      if (safeApplyFix) {
         await listingReservationStatsRef(listingId).set(
           { pendingCount: actual, reconciledAt: new Date() },
           { merge: true }
@@ -129,7 +177,7 @@ export async function reconcileReservationAndListingStats(
   }
 
   const storedUserMap = new Map<string, number>();
-  for (const d of userResStatsSnap.docs) {
+  for (const d of userResStatsRes.docs) {
     storedUserMap.set(d.id, Number(d.data()?.pendingCount ?? 0));
   }
   const allBuyerIds = new Set<string>([
@@ -141,7 +189,7 @@ export async function reconcileReservationAndListingStats(
     const actual = actualUserPending.get(uid) ?? 0;
     if (stored !== actual) {
       report.userReservationMismatches.push({ uid, stored, actual });
-      if (applyFix) {
+      if (safeApplyFix) {
         await userReservationStatsRef(uid).set(
           { pendingCount: actual, reconciledAt: new Date() },
           { merge: true }

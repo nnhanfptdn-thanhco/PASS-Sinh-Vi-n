@@ -4,6 +4,7 @@ import * as React from "react";
 import { authFetch } from "@/lib/firebase/client";
 import { useAuth } from "@/lib/auth/AuthContext";
 import { RequireAdmin } from "@/components/auth/RequireAdmin";
+import { extractApiError } from "@/lib/client/api-error";
 import { Button } from "@/components/ui/Button";
 import { Badge } from "@/components/ui/Badge";
 import { Modal } from "@/components/ui/Modal";
@@ -54,15 +55,6 @@ interface VerificationItem {
   updatedAtMs?: number | null;
 }
 
-function extractApiError(json: unknown, status: number): string {
-  const j = json as { error?: unknown; message?: unknown } | null;
-  if (typeof j?.error === "string") return j.error;
-  const nested = j?.error as { message?: unknown } | undefined;
-  if (typeof nested?.message === "string") return nested.message;
-  if (typeof j?.message === "string") return j.message;
-  return `Yêu cầu thất bại (HTTP ${status}).`;
-}
-
 function AdminVerificationsContent() {
   const { user, adminClaimMissing } = useAuth();
   const [items, setItems] = React.useState<VerificationItem[]>([]);
@@ -75,8 +67,10 @@ function AdminVerificationsContent() {
   const [rejectTarget, setRejectTarget] = React.useState<VerificationItem | null>(null);
   const [rejectReason, setRejectReason] = React.useState(REJECT_REASONS[0]);
   const [rejectNote, setRejectNote] = React.useState("");
+  const [rejectModalError, setRejectModalError] = React.useState<string | null>(null);
 
   const [cardUrls, setCardUrls] = React.useState<Record<string, string>>({});
+  const [cardErrors, setCardErrors] = React.useState<Record<string, string>>({});
   const [cardLoadingId, setCardLoadingId] = React.useState<string | null>(null);
   const reqSeq = React.useRef(0);
 
@@ -85,6 +79,7 @@ function AdminVerificationsContent() {
     setIsLoading(true);
     setLoadError(null);
     setCardUrls({}); // Signed URL chỉ sống 5 phút, không giữ lại
+    setCardErrors({});
     try {
       const res = await authFetch(`/api/admin/verifications?status=${status}`);
       const json = await res.json().catch(() => null);
@@ -94,7 +89,7 @@ function AdminVerificationsContent() {
         setLoadError(
           res.status === 403
             ? "Tài khoản chưa được cấp quyền quản trị ở máy chủ (thiếu custom claim admin). Hãy đăng xuất rồi đăng nhập lại; nếu vẫn lỗi, kiểm tra API /api/auth/bootstrap."
-            : extractApiError(json, res.status)
+            : extractApiError(json, "Không thể tải danh sách hồ sơ.", res.status)
         );
         return;
       }
@@ -122,6 +117,9 @@ function AdminVerificationsContent() {
     if (processingId) return; // chống bấm đúp
     setProcessingId(item.userId);
     setActionError(null);
+    if (action === "reject") {
+      setRejectModalError(null);
+    }
     try {
       const res = await authFetch("/api/admin/verifications", {
         method: "POST",
@@ -135,11 +133,17 @@ function AdminVerificationsContent() {
       });
       const json = await res.json().catch(() => null);
       if (!res.ok) {
-        setActionError(extractApiError(json, res.status));
+        const msg = extractApiError(json, "Thao tác duyệt thẻ thất bại.", res.status);
+        if (action === "reject") {
+          setRejectModalError(msg);
+        } else {
+          setActionError(msg);
+        }
         return;
       }
       setRejectTarget(null);
       setRejectNote("");
+      setRejectModalError(null);
       // Nếu thao tác trên chính tài khoản của admin, làm mới token để nhận claims mới trước khi tải lại danh sách
       if (user && item.userId === user.uid) {
         await user.getIdToken(true).catch(() => undefined);
@@ -147,33 +151,57 @@ function AdminVerificationsContent() {
       await fetchItems(filter); // lấy lại từ server, không cập nhật lạc quan
       if (json?.claimsSynced === false) {
         setActionError(
-          "Đã duyệt, nhưng chưa đồng bộ quyền cho tài khoản. Hệ thống sẽ đồng bộ khi người dùng đăng nhập lại."
+          action === "approve"
+            ? "Đã duyệt hồ sơ, nhưng chưa đồng bộ quyền ngay lập tức. Hệ thống sẽ đồng bộ khi người dùng đăng nhập lại."
+            : "Đã từ chối hồ sơ, nhưng chưa đồng bộ thu hồi quyền ngay lập tức. Hệ thống sẽ đồng bộ khi người dùng đăng nhập lại."
         );
       }
     } catch {
-      setActionError("Lỗi mạng. Thao tác CHƯA được thực hiện, vui lòng thử lại.");
+      const networkMsg = "Lỗi mạng. Thao tác CHƯA được thực hiện, vui lòng thử lại.";
+      if (action === "reject") {
+        setRejectModalError(networkMsg);
+      } else {
+        setActionError(networkMsg);
+      }
     } finally {
       setProcessingId(null);
     }
   };
 
-  const loadCard = async (item: VerificationItem) => {
-    if (cardLoadingId || cardUrls[item.userId]) return;
+  const loadCard = async (item: VerificationItem, forceRefresh = false) => {
+    if (cardLoadingId || (!forceRefresh && cardUrls[item.userId])) return;
+    const seq = reqSeq.current;
     setCardLoadingId(item.userId);
+    setCardErrors((prev) => {
+      if (!prev[item.userId]) return prev;
+      const copy = { ...prev };
+      delete copy[item.userId];
+      return copy;
+    });
     try {
       const res = await authFetch(
         `/api/admin/verifications/card?userId=${encodeURIComponent(item.userId)}`
       );
       const json = await res.json().catch(() => null);
+      if (seq !== reqSeq.current) return;
       if (!res.ok || typeof json?.url !== "string") {
-        setActionError(extractApiError(json, res.status));
+        setCardErrors((prev) => ({
+          ...prev,
+          [item.userId]: extractApiError(json, "Không tải được ảnh thẻ.", res.status),
+        }));
         return;
       }
       setCardUrls((prev) => ({ ...prev, [item.userId]: json.url }));
     } catch {
-      setActionError("Không tải được ảnh thẻ (lỗi mạng).");
+      if (seq !== reqSeq.current) return;
+      setCardErrors((prev) => ({
+        ...prev,
+        [item.userId]: "Không tải được ảnh thẻ (lỗi mạng).",
+      }));
     } finally {
-      setCardLoadingId(null);
+      if (seq === reqSeq.current) {
+        setCardLoadingId(null);
+      }
     }
   };
 
@@ -349,17 +377,62 @@ function AdminVerificationsContent() {
                     {/* Cột 2: Ảnh thẻ sinh viên tải lên */}
                     <div className="relative aspect-[4/3] rounded-xl overflow-hidden bg-slate-900 border border-surface-border group">
                       {cardUrls[item.userId] ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
-                          src={cardUrls[item.userId]}
-                          alt="Ảnh thẻ SV"
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-contain bg-black"
-                        />
+                        <>
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={cardUrls[item.userId]}
+                            alt="Ảnh thẻ SV"
+                            referrerPolicy="no-referrer"
+                            onError={() => {
+                              setCardUrls((prev) => {
+                                const copy = { ...prev };
+                                delete copy[item.userId];
+                                return copy;
+                              });
+                              setCardErrors((prev) => ({
+                                ...prev,
+                                [item.userId]:
+                                  "Ảnh thẻ đã hết hạn đường dẫn (5 phút) hoặc lỗi tải. Bấm để tải lại.",
+                              }));
+                            }}
+                            className="w-full h-full object-contain bg-black"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void loadCard(item, true)}
+                            disabled={cardLoadingId !== null}
+                            title="Tải lại ảnh thẻ"
+                            aria-label="Tải lại ảnh thẻ"
+                            className="absolute top-1.5 right-1.5 p-1.5 rounded-lg bg-black/65 hover:bg-black/85 text-white backdrop-blur-sm transition-colors disabled:opacity-50"
+                          >
+                            <RefreshCw
+                              className={`w-3.5 h-3.5 ${
+                                cardLoadingId === item.userId ? "animate-spin" : ""
+                              }`}
+                            />
+                          </button>
+                        </>
+                      ) : cardErrors[item.userId] ? (
+                        <div className="w-full h-full flex flex-col items-center justify-center gap-2 p-3 text-center">
+                          <p className="text-[11px] text-amber-300 leading-snug">
+                            {cardErrors[item.userId]}
+                          </p>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => void loadCard(item, true)}
+                            disabled={cardLoadingId !== null}
+                            isLoading={cardLoadingId === item.userId}
+                            leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
+                          >
+                            Tải lại ảnh thẻ
+                          </Button>
+                        </div>
                       ) : item.hasCard ? (
                         <button
                           type="button"
-                          onClick={() => loadCard(item)}
+                          onClick={() => void loadCard(item)}
                           disabled={cardLoadingId !== null}
                           className="w-full h-full flex flex-col items-center justify-center gap-1.5 text-xs text-slate-200 hover:bg-slate-800 transition-colors p-3 text-center"
                         >
@@ -400,6 +473,7 @@ function AdminVerificationsContent() {
                         setRejectTarget(item);
                         setRejectReason(REJECT_REASONS[0]);
                         setRejectNote("");
+                        setRejectModalError(null);
                       }}
                     >
                       Từ chối
@@ -428,11 +502,23 @@ function AdminVerificationsContent() {
         {/* Modal xác nhận Từ chối kèm lý do bắt buộc */}
         <Modal
           isOpen={rejectTarget !== null}
-          onClose={() => setRejectTarget(null)}
+          onClose={() => {
+            if (processingId === null) {
+              setRejectTarget(null);
+              setRejectModalError(null);
+            }
+          }}
           title="Từ chối hồ sơ xác minh thẻ"
           description="Bắt buộc chọn lý do rõ ràng để người dùng biết cách sửa và nộp lại."
         >
           <div className="space-y-4">
+            {rejectModalError && (
+              <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 rounded-xl text-xs text-red-700 dark:text-red-300 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{rejectModalError}</span>
+              </div>
+            )}
+
             <div className="space-y-2">
               <label className="block text-xs font-bold text-text-main">
                 Lý do từ chối (bắt buộc) *
@@ -464,6 +550,7 @@ function AdminVerificationsContent() {
               <textarea
                 value={rejectNote}
                 onChange={(e) => setRejectNote(e.target.value)}
+                maxLength={300}
                 placeholder="Ví dụ: Vui lòng chụp thẳng góc và đủ ánh sáng, không che mất phần ngày hết hạn..."
                 className="w-full h-20 p-2.5 text-xs bg-surface border border-surface-border rounded-lg text-text-main placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-primary"
               />
@@ -473,7 +560,11 @@ function AdminVerificationsContent() {
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() => setRejectTarget(null)}
+                disabled={processingId !== null}
+                onClick={() => {
+                  setRejectTarget(null);
+                  setRejectModalError(null);
+                }}
               >
                 Hủy
               </Button>

@@ -1,5 +1,20 @@
 import { NextRequest, NextResponse } from "next/server";
-import { ZodError } from "zod";
+import { ZodError, type ZodIssue } from "zod";
+import { redactErrorMessage } from "@/lib/server/request-utils";
+
+function formatZodIssueMessage(issue: ZodIssue): string {
+  const code = String(issue.code || "");
+  if (code === "unrecognized_keys") {
+    return "Dữ liệu chứa trường không được phép.";
+  }
+  if (code === "invalid_type") {
+    return "Kiểu dữ liệu gửi lên không hợp lệ.";
+  }
+  if (/^Invalid (input|enum|value|option)/i.test(issue.message)) {
+    return "Giá trị nhập vào không hợp lệ.";
+  }
+  return issue.message;
+}
 
 export class ApiError extends Error {
   constructor(
@@ -89,21 +104,22 @@ export function withApi(
       if (err instanceof ZodError) {
         const formattedErrors = err.issues.map((i) => ({
           path: i.path.join("."),
-          message: i.message,
+          message: formatZodIssueMessage(i),
         }));
+        const primaryMessage = formattedErrors[0]?.message || "Dữ liệu không hợp lệ";
         return NextResponse.json(
           {
-            error: "Dữ liệu không hợp lệ",
+            error: primaryMessage,
             code: "VALIDATION_ERROR",
             issues: formattedErrors,
+            details: formattedErrors,
           },
           { status: 400 }
         );
       }
 
-      // Log server error an toàn không kèm PII
-      const errorMsg = err instanceof Error ? err.message : "Unknown error";
-      console.error("[API_ERROR]", errorMsg);
+      // Log server error an toàn không kèm PII / bí mật
+      console.error("[API_ERROR]", redactErrorMessage(err));
 
       return NextResponse.json(
         {

@@ -25,7 +25,7 @@ export const CONFIRMED_HOLD_EXPIRY_HOURS = 72; // Hạn giữ sau khi xác nhậ
 export const NO_SHOW_MIN_WAIT_MINUTES = 60; // Thời gian chờ tối thiểu trước khi báo vắng mặt (60 phút)
 
 // Hạn pass đồ
-export const MAX_PASS_DEADLINE_DAYS = 30; // Hạn pass tối đa 30 ngày từ hôm nay
+export const MAX_PASS_DEADLINE_DAYS = 60; // Hạn pass tối đa 60 ngày từ hôm nay (đồng bộ schema, manage & UI)
 
 // Giới hạn độ dài trường văn bản
 export const TITLE_MIN_LENGTH = 10;

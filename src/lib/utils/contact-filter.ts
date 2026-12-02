@@ -200,7 +200,6 @@ export function isImpersonatingName(name: string): boolean {
     "quantrivien",
     "chopass",
     "moderator",
-    "hotro",
     "support",
     "cskh",
   ];

@@ -137,7 +137,8 @@ export function buildUploadSessionPlan(params: {
 
   if (kind === "avatar") {
     const ext = extensionForContentType(files[0].contentType);
-    const fileName = `avatar.${ext}`;
+    // Dùng tên tệp gắn với sessionId để phiên bỏ dở không bao giờ đè/xóa mất avatar đang dùng trên Cloudinary
+    const fileName = `${sessionId.slice(0, 56)}.${ext}`;
     const prefix = `public/avatars/${uid}/`;
     return {
       prefix,
@@ -159,9 +160,10 @@ export function buildUploadSessionPlan(params: {
       throw new ApiError(400, "INVALID_CHAT_ID", "Thiếu hoặc sai mã hội thoại cho ảnh đính kèm.");
     }
     const prefix = `private/chats/${targetId}/`;
+    const safeSessionPrefix = sessionId.slice(0, 48);
     const issuedFiles = files.map((f, idx) => {
       const ext = extensionForContentType(f.contentType);
-      const fileName = `${sessionId}_${idx}_${crypto.randomBytes(3).toString("hex")}.${ext}`;
+      const fileName = `${safeSessionPrefix}_${idx}_${crypto.randomBytes(3).toString("hex")}.${ext}`;
       return {
         name: fileName,
         path: `${prefix}${fileName}`,

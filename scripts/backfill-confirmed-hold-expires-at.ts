@@ -6,7 +6,9 @@
  *   npx tsx scripts/backfill-confirmed-hold-expires-at.ts [--apply]
  */
 
-import "dotenv/config";
+import dotenv from "dotenv";
+dotenv.config({ path: ".env.local" });
+dotenv.config();
 import { adminDb, FieldValue } from "../src/lib/firebase/admin";
 
 const shouldApply = process.argv.includes("--apply") && !process.argv.includes("--dry-run");

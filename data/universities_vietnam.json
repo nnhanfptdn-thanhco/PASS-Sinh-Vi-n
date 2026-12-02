@@ -2479,7 +2479,7 @@
     "code": "DTV",
     "name": "Trường Đại học Trà Vinh",
     "shortName": "TVU",
-    "provinceCode": "84",
+    "provinceCode": "86",
     "wardCode": "29695",
     "address": "126 Nguyễn Thiện Thành, Phường 5, TP. Trà Vinh, Trà Vinh",
     "campuses": [
@@ -2918,7 +2918,7 @@
     "code": "YTB",
     "name": "Trường Đại học Y Dược Thái Bình",
     "shortName": "TBUMP",
-    "provinceCode": "34",
+    "provinceCode": "33",
     "wardCode": "13145",
     "address": "460 Lý Bôn, Phường Quang Trung, TP. Thái Bình, Thái Bình",
     "campuses": [
@@ -3547,7 +3547,7 @@
     "code": "SP2",
     "name": "Trường Đại học Sư phạm Hà Nội 2",
     "shortName": "HPU2",
-    "provinceCode": "26",
+    "provinceCode": "25",
     "wardCode": "09985",
     "address": "Số 32 Đường Nguyễn Văn Linh, Phường Xuân Hòa, TP. Phúc Yên, Vĩnh Phúc",
     "campuses": [
@@ -3595,7 +3595,7 @@
     "code": "SKN",
     "name": "Trường Đại học Sư phạm Kỹ thuật Nam Định",
     "shortName": "NUTE",
-    "provinceCode": "36",
+    "provinceCode": "33",
     "wardCode": "14140",
     "address": "Phù Nghĩa, Lộc Hạ, TP. Nam Định, Nam Định",
     "campuses": [
@@ -3757,7 +3757,7 @@
     "code": "DQB",
     "name": "Trường Đại học Quảng Bình",
     "shortName": "QBU",
-    "provinceCode": "44",
+    "provinceCode": "42",
     "wardCode": "19100",
     "address": "312 Lý Thường Kiệt, Phường Đồng Phú, TP. Đồng Hới, Quảng Bình",
     "campuses": [
@@ -3872,7 +3872,7 @@
     "code": "DBL",
     "name": "Trường Đại học Bạc Liêu",
     "shortName": "BLU",
-    "provinceCode": "95",
+    "provinceCode": "96",
     "wardCode": "31720",
     "address": "178 Võ Thị Sáu, Phường 8, TP. Bạc Liêu, Bạc Liêu",
     "campuses": [

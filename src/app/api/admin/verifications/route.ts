@@ -152,12 +152,49 @@ export const POST = withApi(async (req: NextRequest) => {
 
   const verificationRef = adminDb.collection("verifications").doc(userId);
   const userRef = adminDb.collection("users").doc(userId);
+  const pendingDeletionRef = adminDb.collection("pendingDeletions").doc(userId);
+
+  const assertTargetAccountActive = (
+    uSnap: FirebaseFirestore.DocumentSnapshot,
+    pdSnap: FirebaseFirestore.DocumentSnapshot
+  ) => {
+    if (pdSnap.exists) {
+      throw new ApiError(
+        409,
+        "ACCOUNT_INACTIVE",
+        "Tài khoản này đang trong quá trình xóa vĩnh viễn và không thể duyệt/từ chối hồ sơ."
+      );
+    }
+    if (uSnap.exists) {
+      const ud = uSnap.data() || {};
+      const st = String(ud.accountStatus || ud.status || "active");
+      if (
+        st !== "active" ||
+        ud.disabled === true ||
+        ud.deleted === true ||
+        ud.deletionState === "pending" ||
+        ud.deletionState === "deleting" ||
+        ud.deletionState === "deleted"
+      ) {
+        throw new ApiError(
+          409,
+          "ACCOUNT_INACTIVE",
+          "Tài khoản người dùng hiện đang bị khóa hoặc đã xóa."
+        );
+      }
+    }
+  };
 
   // ===================== DUYỆT =====================
   if (action === "approve") {
     await adminDb.runTransaction(async (tx) => {
       // ----- READ PHASE: mọi tx.get trước mọi lệnh ghi -----
-      const vSnap = await tx.get(verificationRef);
+      const [vSnap, uSnap, pdSnap] = await Promise.all([
+        tx.get(verificationRef),
+        tx.get(userRef),
+        tx.get(pendingDeletionRef),
+      ]);
+      assertTargetAccountActive(uSnap, pdSnap);
       if (!vSnap.exists) {
         throw new ApiError(404, "VERIFICATION_NOT_FOUND", "Không tìm thấy hồ sơ xác minh");
       }
@@ -246,8 +283,14 @@ export const POST = withApi(async (req: NextRequest) => {
 
   // ===================== TỪ CHỐI =====================
   // Ghi nguyên tử: đổi trạng thái + thông báo + log + đặt cardPurgeAt = now + 30 ngày trong cùng transaction
+  let rejectedWasDataUrl = false;
   await adminDb.runTransaction(async (tx) => {
-    const snap = await tx.get(verificationRef);
+    const [snap, uSnap, pdSnap] = await Promise.all([
+      tx.get(verificationRef),
+      tx.get(userRef),
+      tx.get(pendingDeletionRef),
+    ]);
+    assertTargetAccountActive(uSnap, pdSnap);
     if (!snap.exists) {
       throw new ApiError(404, "VERIFICATION_NOT_FOUND", "Không tìm thấy hồ sơ xác minh");
     }
@@ -257,6 +300,7 @@ export const POST = withApi(async (req: NextRequest) => {
     }
     const p = typeof v.cardStoragePath === "string" ? v.cardStoragePath : null;
     const isDataUrl = !!p && p.startsWith("data:image/");
+    rejectedWasDataUrl = isDataUrl;
 
     const purgeDate = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
     tx.update(verificationRef, {
@@ -314,9 +358,11 @@ export const POST = withApi(async (req: NextRequest) => {
     NextResponse.json({
       success: true,
       claimsSynced,
-      cardDeleted: false,
-      cardPurgeAtScheduled: true,
-      message: "Đã từ chối hồ sơ xác minh. Ảnh thẻ được lên lịch xóa tự động sau 30 ngày (hoặc qua cron).",
+      cardDeleted: rejectedWasDataUrl,
+      cardPurgeAtScheduled: !rejectedWasDataUrl,
+      message: rejectedWasDataUrl
+        ? "Đã từ chối hồ sơ xác minh và xóa ngay ảnh Data URL cũ."
+        : "Đã từ chối hồ sơ xác minh. Ảnh thẻ được lên lịch xóa tự động sau 30 ngày (hoặc qua cron).",
     })
   );
 });

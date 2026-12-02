@@ -2,7 +2,6 @@
 
 import * as React from "react";
 import Link from "next/link";
-import Image from "next/image";
 import { usePathname } from "next/navigation";
 import {
   GraduationCap,
@@ -39,11 +38,16 @@ export function Header() {
   const pathname = usePathname();
   const { user, profile, role, isLoading, logout } = useAuth();
   const [dropdownOpen, setDropdownOpen] = React.useState(false);
+  const [avatarLoadError, setAvatarLoadError] = React.useState(false);
   const dropdownRef = React.useRef<HTMLDivElement>(null);
 
-  // Đóng dropdown khi click ra ngoài hoặc nhấn Esc
   React.useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
+    setAvatarLoadError(false);
+  }, [profile?.photoURL]);
+
+  // Đóng dropdown khi chạm/click ra ngoài (hỗ trợ cả iOS/iPadOS Safari) hoặc nhấn Esc
+  React.useEffect(() => {
+    const handleClickOutside = (event: PointerEvent) => {
       if (
         dropdownRef.current &&
         !dropdownRef.current.contains(event.target as Node)
@@ -59,12 +63,12 @@ export function Header() {
     };
 
     if (dropdownOpen) {
-      document.addEventListener("mousedown", handleClickOutside);
+      document.addEventListener("pointerdown", handleClickOutside);
       document.addEventListener("keydown", handleKeyDown);
     }
 
     return () => {
-      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("pointerdown", handleClickOutside);
       document.removeEventListener("keydown", handleKeyDown);
     };
   }, [dropdownOpen]);
@@ -234,13 +238,15 @@ export function Header() {
               >
                 {/* Avatar người dùng */}
                 <div className="w-7 h-7 rounded-full overflow-hidden bg-primary-light text-primary flex items-center justify-center font-bold text-xs shrink-0 border border-primary/20">
-                  {profile?.photoURL ? (
-                    <Image
+                  {profile?.photoURL && !avatarLoadError ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
                       src={profile.photoURL}
                       alt={profile.displayName || "Avatar"}
                       width={28}
                       height={28}
                       referrerPolicy="no-referrer"
+                      onError={() => setAvatarLoadError(true)}
                       className="w-full h-full object-cover"
                     />
                   ) : (
@@ -253,7 +259,13 @@ export function Header() {
                     {profile?.displayName || "Sinh viên"}
                   </span>
                   <span className="text-[10px] text-text-muted leading-tight truncate">
-                    {role === "admin" ? "Quản trị viên" : role === "verified" ? "Đã duyệt thẻ" : "Chưa duyệt"}
+                    {role === "admin"
+                      ? "Quản trị viên"
+                      : role === "verified" || profile?.verificationStatus === "approved"
+                      ? "Đã duyệt thẻ"
+                      : profile?.verificationStatus === "pending"
+                      ? "Chờ duyệt thẻ"
+                      : "Chưa duyệt"}
                   </span>
                 </div>
 
@@ -378,7 +390,7 @@ export function Header() {
                         setDropdownOpen(false);
                         await logout();
                       }}
-                      className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium text-danger-solid hover:bg-danger-subtle/20 rounded-xl transition-colors"
+                      className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium text-danger-solid hover:bg-danger-bg/60 rounded-xl transition-colors"
                     >
                       <LogOut className="w-4 h-4 shrink-0" />
                       <span>Đăng xuất</span>

@@ -286,6 +286,34 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 } catch {
                   // Bỏ qua lỗi làm mới token
                 }
+              } else if (
+                (verificationStatus === "rejected" || verificationStatus === "expired") &&
+                !latestD.isAdmin &&
+                (latestD.isVerified || latestD.role === "verified")
+              ) {
+                // Nếu hồ sơ bị từ chối/hết hạn, làm mới token và hạ role UI ngay lập tức
+                try {
+                  const refreshedToken = await currentUser.getIdTokenResult(true);
+                  if (seq !== authSeq) return;
+                  const refreshedD = deriveRole(refreshedToken.claims as Record<string, unknown>);
+                  const effectiveRole: UserRole =
+                    refreshedD.isAdmin ? "admin" : "pending";
+                  derivedRoleRef.current = {
+                    ...refreshedD,
+                    isVerified: refreshedD.isAdmin,
+                    role: effectiveRole,
+                  };
+                  setRole(effectiveRole);
+                  setAdminClaimMissing(refreshedD.adminClaimMissing);
+                } catch {
+                  if (seq !== authSeq) return;
+                  derivedRoleRef.current = {
+                    ...latestD,
+                    isVerified: false,
+                    role: "pending",
+                  };
+                  setRole("pending");
+                }
               }
             } else {
               verificationStatus = latestD.isAdmin || latestD.isVerified ? "approved" : "none";
@@ -312,6 +340,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     });
 
     return () => {
+      authSeq++;
       unsubscribeAuth();
       if (unsubUserDoc) unsubUserDoc();
       if (unsubVerificationDoc) unsubVerificationDoc();

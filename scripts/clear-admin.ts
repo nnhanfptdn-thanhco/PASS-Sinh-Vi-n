@@ -1,4 +1,6 @@
-import "dotenv/config";
+import dotenv from "dotenv";
+dotenv.config({ path: ".env.local" });
+dotenv.config();
 /**
  * CLI Script: Gỡ quyền Quản trị viên (Admin), dọn hồ sơ ADMIN tổng hợp và thu hồi toàn bộ token đăng nhập.
  *
@@ -83,6 +85,7 @@ async function main() {
     targetUid: uid,
     targetEmail: email,
     keptStudentVerification: keepVerified,
+    timestamp: FieldValue.serverTimestamp(),
     performedAt: FieldValue.serverTimestamp(),
     performedBy: "CLI_SCRIPT_CLEAR_ADMIN",
   });

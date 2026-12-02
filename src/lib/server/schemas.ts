@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { containsContactInfo } from "@/lib/utils/contact-filter";
 import { todayVN, addDaysVN } from "@/lib/utils/date";
+import { MAX_PASS_DEADLINE_DAYS } from "@/lib/constants/listing";
 
 export const FIRESTORE_ID_SCHEMA = z
   .string()
@@ -60,9 +61,9 @@ export const createListingSchema = z
       }, "Hạn pass không phải là ngày hợp lệ trên lịch")
       .refine((val) => {
         const today = todayVN();
-        const maxDeadline = addDaysVN(today, 60);
+        const maxDeadline = addDaysVN(today, MAX_PASS_DEADLINE_DAYS);
         return val >= today && val <= maxDeadline;
-      }, "Hạn pass phải nằm trong khoảng từ hôm nay đến tối đa 60 ngày tới"),
+      }, `Hạn pass phải nằm trong khoảng từ hôm nay đến tối đa ${MAX_PASS_DEADLINE_DAYS} ngày tới`),
     schoolCode: z.string().max(32).optional(),
     campusId: z.string().max(64).optional(),
     provinceCode: z.string().max(32).optional(),
@@ -78,7 +79,11 @@ export const createListingSchema = z
         campusDelivery: z.boolean().default(false),
         shipFeeNote: z.string().max(200).optional(),
       })
-      .strict(),
+      .strict()
+      .refine(
+        (m) => m.pickup || m.sellerDelivery || m.carrierShipping || m.campusDelivery,
+        "Vui lòng chọn ít nhất một phương thức giao nhận"
+      ),
     itemDimensions: z
       .object({
         weight: z.union([z.string().max(50), z.number().finite().nonnegative().max(10000)]).optional(),
@@ -93,7 +98,14 @@ export const createListingSchema = z
       .max(10, "Tối đa 10 ảnh"),
     thumbs: z.array(z.string().max(2048, "Đường dẫn thumbnail quá dài")).max(10).optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (d) => d.originalPrice === undefined || d.originalPrice >= d.price,
+    {
+      message: "Giá mua mới ban đầu phải lớn hơn hoặc bằng giá pass",
+      path: ["originalPrice"],
+    }
+  );
 
 export const contactRequestSchema = z
   .object({

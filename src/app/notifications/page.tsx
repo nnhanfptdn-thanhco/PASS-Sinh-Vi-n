@@ -11,6 +11,8 @@ import {
   ShieldCheck,
   Package,
   Loader2,
+  AlertTriangle,
+  RefreshCw,
 } from "lucide-react";
 import Link from "next/link";
 import { RequireAuth } from "@/components/auth/RequireAuth";
@@ -114,14 +116,20 @@ export default function NotificationsPage() {
   const [notifications, setNotifications] = React.useState<NotificationItem[]>([]);
   const [isLoading, setIsLoading] = React.useState(true);
   const [isMarkingAll, setIsMarkingAll] = React.useState(false);
+  const [loadError, setLoadError] = React.useState<string | null>(null);
+  const [actionError, setActionError] = React.useState<string | null>(null);
+  const [reloadSeq, setReloadSeq] = React.useState(0);
 
   React.useEffect(() => {
     if (!user) {
       setNotifications([]);
+      setLoadError(null);
       setIsLoading(false);
       return;
     }
 
+    setIsLoading(true);
+    setLoadError(null);
     let fallbackUnsub: Unsubscribe | null = null;
 
     try {
@@ -139,6 +147,7 @@ export default function NotificationsPage() {
             mapNotificationDoc(docSnap.id, docSnap.data() as Record<string, unknown>)
           );
           setNotifications(items);
+          setLoadError(null);
           setIsLoading(false);
         },
         (err) => {
@@ -157,10 +166,11 @@ export default function NotificationsPage() {
                 )
                 .sort((a, b) => b.createdAtMs - a.createdAtMs);
               setNotifications(fallbackItems);
+              setLoadError(null);
               setIsLoading(false);
             },
             () => {
-              setNotifications([]);
+              setLoadError("Không thể tải danh sách thông báo. Vui lòng kiểm tra kết nối và thử lại.");
               setIsLoading(false);
             }
           );
@@ -172,15 +182,17 @@ export default function NotificationsPage() {
         fallbackUnsub?.();
       };
     } catch {
-      setNotifications([]);
+      setLoadError("Không thể khởi tạo kết nối thông báo. Vui lòng thử lại.");
       setIsLoading(false);
     }
-  }, [user]);
+  }, [user, reloadSeq]);
 
   const markAllAsRead = async () => {
     const unreadItems = notifications.filter((n) => !n.read);
     if (unreadItems.length === 0) return;
 
+    const prevNotifications = notifications;
+    setActionError(null);
     setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
     setIsMarkingAll(true);
     try {
@@ -194,6 +206,8 @@ export default function NotificationsPage() {
       await batch.commit();
     } catch (err) {
       console.warn("Không thể lưu trạng thái đã đọc tất cả:", err);
+      setNotifications(prevNotifications);
+      setActionError("Không thể cập nhật trạng thái đã đọc. Vui lòng thử lại.");
     } finally {
       setIsMarkingAll(false);
     }
@@ -201,13 +215,19 @@ export default function NotificationsPage() {
 
   const markSingleAsRead = (item: NotificationItem) => {
     if (item.read) return;
+    setActionError(null);
     setNotifications((prev) =>
       prev.map((n) => (n.id === item.id ? { ...n, read: true } : n))
     );
     updateDoc(doc(db, "notifications", item.id), {
       read: true,
       updatedAt: serverTimestamp(),
-    }).catch(() => undefined);
+    }).catch(() => {
+      setNotifications((prev) =>
+        prev.map((n) => (n.id === item.id ? { ...n, read: false } : n))
+      );
+      setActionError("Không thể đánh dấu đã đọc thông báo. Vui lòng thử lại.");
+    });
   };
 
   const unreadCount = notifications.filter((n) => !n.read).length;
@@ -244,6 +264,40 @@ export default function NotificationsPage() {
             </Button>
           )}
         </div>
+
+        {/* Cảnh báo lỗi tải hoặc lỗi cập nhật */}
+        {loadError && (
+          <div className="p-4 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 rounded-xl flex items-center justify-between gap-3 text-red-700 dark:text-red-300 text-xs">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{loadError}</span>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
+              onClick={() => setReloadSeq((n) => n + 1)}
+            >
+              Thử lại
+            </Button>
+          </div>
+        )}
+
+        {actionError && (
+          <div className="p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/60 rounded-xl flex items-center justify-between gap-3 text-amber-800 dark:text-amber-300 text-xs">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{actionError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActionError(null)}
+              className="font-bold underline hover:no-underline shrink-0"
+            >
+              Đóng
+            </button>
+          </div>
+        )}
 
         {/* Nội dung danh sách */}
         {isLoading ? (

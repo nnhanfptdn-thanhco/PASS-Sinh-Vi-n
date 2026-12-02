@@ -51,11 +51,21 @@ function isCredentialOrPermissionError(code: string, msg: string): boolean {
 
 function isExplicitRevocationError(code: string, msg: string): boolean {
   const lowerMsg = msg.toLowerCase();
+  if (code === "auth/id-token-revoked" || code === "auth/user-disabled") {
+    return true;
+  }
+  // Tránh nhận nhầm lỗi hạ tầng GCP như "Identity Toolkit API is disabled" hay "service account is disabled"
+  if (
+    lowerMsg.includes("api is disabled") ||
+    lowerMsg.includes("has not been used") ||
+    lowerMsg.includes("service account")
+  ) {
+    return false;
+  }
   return (
-    code === "auth/id-token-revoked" ||
-    code === "auth/user-disabled" ||
-    lowerMsg.includes("revoked") ||
-    lowerMsg.includes("disabled")
+    lowerMsg.includes("id token has been revoked") ||
+    lowerMsg.includes("user record is disabled") ||
+    lowerMsg.includes("user account has been disabled")
   );
 }
 

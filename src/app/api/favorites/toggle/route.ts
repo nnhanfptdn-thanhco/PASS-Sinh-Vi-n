@@ -16,22 +16,56 @@ const favoriteToggleSchema = z
   })
   .strict();
 
+const MAX_FAVORITES_PER_USER = 200;
+
 export const GET = withApi(async (req: NextRequest) => {
   const auth = await requireAuth(req);
-  const snap = await adminDb
-    .collection("favorites")
-    .where("userId", "==", auth.uid)
-    .limit(200)
-    .get();
+  await consumeRateLimit({
+    scope: "favorites_read",
+    key: auth.uid,
+    limit: 120,
+    windowSec: 60,
+    customMessage: "Bạn tải danh sách yêu thích quá nhanh. Vui lòng thử lại sau giây lát.",
+  });
 
-  const listingIds = snap.docs
+  let docs: FirebaseFirestore.QueryDocumentSnapshot[];
+  try {
+    const snap = await adminDb
+      .collection("favorites")
+      .where("userId", "==", auth.uid)
+      .orderBy("createdAt", "desc")
+      .limit(MAX_FAVORITES_PER_USER)
+      .get();
+    docs = snap.docs;
+  } catch (err: unknown) {
+    const msg = String(err || "");
+    if (msg.includes("requires an index") || msg.includes("FAILED_PRECONDITION")) {
+      const snap = await adminDb
+        .collection("favorites")
+        .where("userId", "==", auth.uid)
+        .limit(MAX_FAVORITES_PER_USER)
+        .get();
+      docs = snap.docs;
+    } else {
+      throw err;
+    }
+  }
+
+  const listingIds = docs
     .map((d) => String(d.data()?.listingId || ""))
     .filter(Boolean);
 
-  return NextResponse.json({
-    success: true,
-    listingIds,
-  });
+  return NextResponse.json(
+    {
+      success: true,
+      listingIds,
+    },
+    {
+      headers: {
+        "Cache-Control": "no-store, private",
+      },
+    }
+  );
 });
 
 export const POST = withApi(async (req: NextRequest) => {
@@ -85,6 +119,18 @@ export const POST = withApi(async (req: NextRequest) => {
           400,
           "LISTING_NOT_AVAILABLE",
           "Chỉ có thể lưu yêu thích tin đăng đang hiển thị hoặc đang giữ chỗ còn hiệu lực."
+        );
+      }
+
+      // Kiểm tra trần 200 tin yêu thích mỗi tài khoản để đồng bộ với GET limit(200)
+      const existingFavsSnap = await transaction.get(
+        adminDb.collection("favorites").where("userId", "==", userId).limit(MAX_FAVORITES_PER_USER)
+      );
+      if (existingFavsSnap.size >= MAX_FAVORITES_PER_USER) {
+        throw new ApiError(
+          429,
+          "FAVORITES_LIMIT_REACHED",
+          `Bạn đã đạt giới hạn tối đa ${MAX_FAVORITES_PER_USER} tin yêu thích. Vui lòng bỏ bớt tin cũ trước khi lưu thêm.`
         );
       }
 

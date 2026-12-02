@@ -47,6 +47,7 @@ export function ListingCard({
   const router = useRouter();
   const { user } = useAuth();
   const [favorite, setFavorite] = React.useState(isFavorite);
+  const togglingRef = React.useRef(false);
 
   React.useEffect(() => {
     setFavorite(isFavorite);
@@ -64,6 +65,8 @@ export function ListingCard({
       router.push(`/auth/login?next=${encodeURIComponent(`/listings/${id}`)}`);
       return;
     }
+    if (togglingRef.current) return;
+    togglingRef.current = true;
     const nextVal = !favorite;
     setFavorite(nextVal);
     try {
@@ -77,6 +80,8 @@ export function ListingCard({
       }
     } catch {
       setFavorite(!nextVal);
+    } finally {
+      togglingRef.current = false;
     }
   };
 
@@ -161,7 +166,7 @@ export function ListingCard({
                 {formatCurrencyVND(originalPrice)}
               </span>
             )}
-            {discountPercent && (
+            {discountPercent !== null && discountPercent > 0 && (
               <span className="text-[11px] font-semibold text-urgent-solid">
                 -{discountPercent}%
               </span>

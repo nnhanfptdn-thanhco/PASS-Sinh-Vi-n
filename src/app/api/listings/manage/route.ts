@@ -98,13 +98,14 @@ export const POST = withApi(async (req: NextRequest) => {
     if (action === "show" || action === "renew") {
       const statsRef = sellerListingStatsRef(sellerId);
       const titleLockRef = sellerTitleLockRef(sellerId, titleNormalized);
+      const isAdminRestoring = currentStatus === "hidden_by_admin" && isAdmin;
       const needsNewSlot =
         action === "show" ||
         currentStatus === "expired" ||
-        (action === "renew" && currentStatus === "hidden_by_seller");
+        (action === "renew" &&
+          (currentStatus === "hidden_by_seller" || isAdminRestoring));
 
-      const [statsSnap, activeSnap, titleLockSnap] = await Promise.all([
-        transaction.get(statsRef),
+      const [activeSnap, titleLockSnap] = await Promise.all([
         needsNewSlot
           ? transaction.get(
               adminDb
@@ -117,9 +118,8 @@ export const POST = withApi(async (req: NextRequest) => {
       ]);
 
       if (needsNewSlot) {
-        const storedCount = statsSnap.exists ? Math.max(0, Number(statsSnap.data()?.activeCount ?? 0)) : 0;
-        const queriedCount = activeSnap ? activeSnap.size : 0;
-        const currentActiveCount = Math.max(storedCount, queriedCount);
+        // Tự phục hồi bộ đếm từ truy vấn thực tế trong transaction thay vì Math.max gây lệch tăng dần
+        const currentActiveCount = activeSnap ? activeSnap.size : 0;
 
         if (currentActiveCount >= MAX_ACTIVE_LISTINGS_PER_SELLER) {
           throw new ApiError(
@@ -139,6 +139,27 @@ export const POST = withApi(async (req: NextRequest) => {
             "DUPLICATE_TITLE",
             "Bạn đã có một tin đăng khác trùng tiêu đề đang hoạt động."
           );
+        }
+
+        if (activeSnap && titleNormalized) {
+          for (const activeDoc of activeSnap.docs) {
+            if (activeDoc.id === listingId) continue;
+            const activeData = activeDoc.data();
+            const existingTitleNorm = normalizeVi(String(activeData.title || ""));
+            const isExactDuplicate = existingTitleNorm === titleNormalized;
+            const isSubDuplicate =
+              titleNormalized.length >= 15 &&
+              existingTitleNorm.length >= 15 &&
+              (existingTitleNorm.includes(titleNormalized) ||
+                titleNormalized.includes(existingTitleNorm));
+            if (isExactDuplicate || isSubDuplicate) {
+              throw new ApiError(
+                409,
+                "DUPLICATE_TITLE",
+                "Bạn đã có một tin đăng tương tự đang hoạt động."
+              );
+            }
+          }
         }
 
         transaction.set(
@@ -165,6 +186,27 @@ export const POST = withApi(async (req: NextRequest) => {
           updatedAt: FieldValue.serverTimestamp(),
         });
 
+        if (isAdminRestoring) {
+          transaction.set(adminDb.collection("adminLogs").doc(), {
+            adminUid: callerUid,
+            adminEmail: auth.email || "admin",
+            action: "UNHIDE_LISTING_BY_ADMIN",
+            targetListingId: listingId,
+            targetUserId: sellerId,
+            viaAction: "show",
+            timestamp: FieldValue.serverTimestamp(),
+          });
+          transaction.set(adminDb.collection("notifications").doc(), {
+            userId: sellerId,
+            type: "listing_restored",
+            title: "Tin đăng của bạn đã được mở lại",
+            body: `Quản trị viên đã khôi phục hiển thị cho tin đăng "${String(listingData.title || "")}".`,
+            targetId: listingId,
+            read: false,
+            createdAt: FieldValue.serverTimestamp(),
+          });
+        }
+
         return {
           jobId: null as string | null,
           payload: {
@@ -183,7 +225,9 @@ export const POST = withApi(async (req: NextRequest) => {
       if (newDeadline > maxDeadline) newDeadline = maxDeadline;
 
       const newStatus =
-        currentStatus === "expired" || currentStatus === "hidden_by_seller"
+        currentStatus === "expired" ||
+        currentStatus === "hidden_by_seller" ||
+        isAdminRestoring
           ? "active"
           : currentStatus;
       transaction.update(listingRef, {
@@ -192,6 +236,28 @@ export const POST = withApi(async (req: NextRequest) => {
         updatedAt: FieldValue.serverTimestamp(),
         renewedAt: FieldValue.serverTimestamp(),
       });
+
+      if (isAdminRestoring) {
+        transaction.set(adminDb.collection("adminLogs").doc(), {
+          adminUid: callerUid,
+          adminEmail: auth.email || "admin",
+          action: "UNHIDE_LISTING_BY_ADMIN",
+          targetListingId: listingId,
+          targetUserId: sellerId,
+          viaAction: "renew",
+          newDeadline,
+          timestamp: FieldValue.serverTimestamp(),
+        });
+        transaction.set(adminDb.collection("notifications").doc(), {
+          userId: sellerId,
+          type: "listing_restored",
+          title: "Tin đăng của bạn đã được mở lại và gia hạn",
+          body: `Quản trị viên đã khôi phục và gia hạn tin đăng "${String(listingData.title || "")}" đến ${newDeadline}.`,
+          targetId: listingId,
+          read: false,
+          createdAt: FieldValue.serverTimestamp(),
+        });
+      }
 
       return {
         jobId: null as string | null,

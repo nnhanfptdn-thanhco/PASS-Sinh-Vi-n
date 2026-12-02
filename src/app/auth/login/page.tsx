@@ -68,6 +68,9 @@ function LoginForm() {
         (vStatus === "none" || vStatus === "rejected" || vStatus === "expired")
       ) {
         router.replace("/auth/onboarding");
+      } else if (isVerificationLoaded && !vStatus) {
+        // Trường hợp profile chưa kịp nạp do lỗi mạng tạm thời sau đăng nhập: đưa về trang đích thay vì kẹt ở /auth/login
+        router.replace(targetNext !== "/" ? targetNext : "/");
       }
     }
   }, [user, profile, role, isAuthLoading, isVerificationLoaded, targetNext, router]);

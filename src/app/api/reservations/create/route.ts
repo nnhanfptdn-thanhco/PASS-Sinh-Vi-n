@@ -75,16 +75,12 @@ export const POST = withApi(async (req: NextRequest) => {
     const [
       listingSnap,
       activeLockSnap,
-      listingStatsSnap,
-      buyerStatsSnap,
       existingActiveSnap,
       currentPendingSnap,
       buyerPendingSnap,
     ] = await Promise.all([
       transaction.get(listingRef),
       transaction.get(activeLockRef),
-      transaction.get(listingStatsRef),
-      transaction.get(buyerStatsRef),
       transaction.get(
         adminDb
           .collection("reservations")
@@ -157,10 +153,8 @@ export const POST = withApi(async (req: NextRequest) => {
       );
     }
 
-    const storedListingPending = listingStatsSnap.exists
-      ? Math.max(0, Number(listingStatsSnap.data()?.pendingCount ?? 0))
-      : 0;
-    const effectiveListingPending = Math.max(storedListingPending, currentPendingSnap.size);
+    // Tự phục hồi bộ đếm từ truy vấn thực tế trong cùng transaction (tránh lệch tăng dần)
+    const effectiveListingPending = currentPendingSnap.size;
 
     if (effectiveListingPending >= MAX_PENDING_RESERVATIONS_PER_LISTING) {
       throw new ApiError(
@@ -170,10 +164,7 @@ export const POST = withApi(async (req: NextRequest) => {
       );
     }
 
-    const storedBuyerPending = buyerStatsSnap.exists
-      ? Math.max(0, Number(buyerStatsSnap.data()?.pendingCount ?? 0))
-      : 0;
-    const effectiveBuyerPending = Math.max(storedBuyerPending, buyerPendingSnap.size);
+    const effectiveBuyerPending = buyerPendingSnap.size;
 
     if (effectiveBuyerPending >= MAX_PENDING_RESERVATIONS_PER_BUYER) {
       throw new ApiError(

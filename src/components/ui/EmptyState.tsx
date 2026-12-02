@@ -19,10 +19,11 @@ export function EmptyState({
   description = "Hãy là người đầu tiên đăng pass đồ cũ hoặc giáo trình cho các bạn sinh viên cùng trường nhé!",
   actionText,
   actionLabel,
-  actionHref = "/listings/new",
+  actionHref,
   onAction,
 }: EmptyStateProps) {
   const label = actionLabel || actionText || "Đăng món đồ đầu tiên của trường bạn";
+  const effectiveHref = onAction ? actionHref : (actionHref ?? "/listings/new");
   return (
     <div className="flex flex-col items-center justify-center p-8 text-center bg-surface border border-dashed border-surface-border rounded-2xl max-w-md mx-auto my-6 space-y-4">
       <div className="w-16 h-16 rounded-full bg-primary-light flex items-center justify-center">
@@ -36,23 +37,23 @@ export function EmptyState({
         </p>
       </div>
 
-      {actionHref ? (
-        <Link
-          href={actionHref}
-          className="inline-flex items-center justify-center font-medium rounded-lg transition-colors h-11 px-4 text-sm bg-primary text-white hover:bg-primary-hover shadow-subtle gap-2 cursor-pointer"
-        >
-          <PlusCircle className="w-4 h-4" />
-          <span>{label}</span>
-        </Link>
-      ) : onAction ? (
+      {onAction ? (
         <Button
           onClick={onAction}
           variant="primary"
           size="md"
           leftIcon={<PlusCircle className="w-4 h-4" />}
         >
-          {actionText}
+          {label}
         </Button>
+      ) : effectiveHref ? (
+        <Link
+          href={effectiveHref}
+          className="inline-flex items-center justify-center font-medium rounded-lg transition-colors h-11 px-4 text-sm bg-primary text-white hover:bg-primary-hover shadow-subtle gap-2 cursor-pointer"
+        >
+          <PlusCircle className="w-4 h-4" />
+          <span>{label}</span>
+        </Link>
       ) : null}
     </div>
   );

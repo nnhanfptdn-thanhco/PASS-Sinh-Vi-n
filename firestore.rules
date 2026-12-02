@@ -36,17 +36,6 @@ service cloud.firestore {
         );
     }
 
-    // Nguồn chân lý sinh viên đã duyệt dựa trực tiếp trên Firestore (không dùng legacy studentVerified claim)
-    function isVerified() {
-      return isActiveAccount() && (
-        isAdmin() ||
-        (
-          exists(/databases/$(database)/documents/verifications/$(request.auth.uid)) &&
-          get(/databases/$(database)/documents/verifications/$(request.auth.uid)).data.status == 'approved'
-        )
-      );
-    }
-
     // 1. users: Đọc công khai profile; tạo/xóa qua Server API; update chỉ photoURL khi tài khoản active
     match /users/{userId} {
       allow read: if true;
@@ -59,8 +48,9 @@ service cloud.firestore {
               request.resource.data.photoURL is string &&
               request.resource.data.photoURL.size() <= 500 &&
               (
-                request.resource.data.photoURL.matches('https://lh3\\.googleusercontent\\.com/.*') ||
-                request.resource.data.photoURL.matches('https://firebasestorage\\.googleapis\\.com/v0/b/cho-pass-sv(-dev)?\\.(firebasestorage\\.app|appspot\\.com)/o/public%2Favatars%2F' + userId + '%2Favatar\\.(webp|jpg)(\\?.*)?')
+                request.resource.data.photoURL.matches('https://lh[3-6]\\.googleusercontent\\.com/.*') ||
+                request.resource.data.photoURL.matches('https://res\\.cloudinary\\.com/edlaa8go/image/upload/(v[0-9]+/)?public/avatars/' + userId + '/(avatar|[A-Za-z0-9_-]{8,64})\\.(webp|jpg)') ||
+                request.resource.data.photoURL.matches('https://firebasestorage\\.googleapis\\.com/v0/b/cho-pass-sv(-(dev|prod))?\\.(firebasestorage\\.app|appspot\\.com)/o/public%2Favatars%2F' + userId + '%2F(avatar|[A-Za-z0-9_-]{8,64})\\.(webp|jpg)(\\?.*)?')
               )
             )
           ))
@@ -155,14 +145,9 @@ service cloud.firestore {
       allow write: if false;
     }
 
-    // 9. favorites & follows: Ghi duy nhất qua Server API
+    // 9. favorites: Ghi duy nhất qua Server API
     match /favorites/{favId} {
       allow read: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
-      allow write: if false;
-    }
-
-    match /follows/{followId} {
-      allow read: if isAuthenticated() && (resource.data.followerId == request.auth.uid || isAdmin());
       allow write: if false;
     }
 
@@ -188,7 +173,8 @@ service cloud.firestore {
       allow read: if isAuthenticated() && resource.data.userId == request.auth.uid;
       allow create: if false;
       allow update: if isActiveAccount() && resource.data.userId == request.auth.uid &&
-                    request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'updatedAt']);
+                    request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'updatedAt']) &&
+                    request.resource.data.read is bool;
       allow delete: if isActiveAccount() && resource.data.userId == request.auth.uid;
     }
 

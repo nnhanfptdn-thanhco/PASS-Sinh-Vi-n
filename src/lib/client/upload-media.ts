@@ -63,7 +63,7 @@ export async function uploadMediaBlobWithTimeout(params: {
         publicUrl: needPublicUrl ? json.secure_url : undefined,
       };
     } catch (err: unknown) {
-      if (err instanceof DOMException && err.name === "AbortError") {
+      if ((err instanceof DOMException && err.name === "AbortError") || controller.signal.aborted) {
         throw new Error("Quá thời gian tải ảnh lên hệ thống. Vui lòng thử lại với mạng ổn định hơn.");
       }
       throw err;
@@ -97,6 +97,22 @@ export async function uploadMediaBlobWithTimeout(params: {
     );
   });
 
-  const publicUrl = needPublicUrl ? await getDownloadURL(uploadedRef) : undefined;
+  let publicUrl: string | undefined = undefined;
+  if (needPublicUrl) {
+    let urlTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      publicUrl = await Promise.race([
+        getDownloadURL(uploadedRef),
+        new Promise<never>((_, reject) => {
+          urlTimer = setTimeout(
+            () => reject(new Error("Quá thời gian lấy đường dẫn ảnh sau khi tải lên. Vui lòng thử lại.")),
+            Math.min(10_000, timeoutMs)
+          );
+        }),
+      ]);
+    } finally {
+      if (urlTimer) clearTimeout(urlTimer);
+    }
+  }
   return { path: file.path, publicUrl };
 }

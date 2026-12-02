@@ -47,6 +47,8 @@
 
 /* Dark Mode */
 .dark {
+  --primary-light: 6 78 59; /* emerald-900 */
+
   --background: 15 23 42; /* slate-900 */
   --surface: 30 41 59; /* slate-800 */
   --surface-muted: 51 65 85; /* slate-700 */
@@ -66,6 +68,11 @@
 
   --danger-bg: 127 29 29;
   --danger-text: 254 202 202;
+}
+
+.dark[data-theme="ocean"],
+[data-theme="ocean"].dark {
+  --primary-light: 30 58 138; /* blue-900 */
 }
 
 /* Global Reset & Base Typography */

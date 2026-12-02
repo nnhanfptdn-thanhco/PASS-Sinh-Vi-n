@@ -142,7 +142,8 @@ export function validateManageListingAction(
       if (
         currentStatus !== "active" &&
         currentStatus !== "expired" &&
-        currentStatus !== "hidden_by_seller"
+        currentStatus !== "hidden_by_seller" &&
+        !(currentStatus === "hidden_by_admin" && isAdmin)
       ) {
         return {
           valid: false,

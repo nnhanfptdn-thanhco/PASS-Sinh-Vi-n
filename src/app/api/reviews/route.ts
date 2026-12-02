@@ -10,6 +10,24 @@ import { z } from "zod";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+function toMs(v: unknown): number | null {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (v instanceof Date) {
+    const ms = v.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof v === "string" && v.trim()) {
+    const ms = Date.parse(v);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  const ts = v as { toMillis?: () => number } | null | undefined;
+  if (typeof ts?.toMillis === "function") {
+    const ms = ts.toMillis();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
 const reviewSchema = z
   .object({
     reservationId: FIRESTORE_ID_SCHEMA,
@@ -66,11 +84,15 @@ export const POST = withApi(async (req: NextRequest) => {
       );
     }
 
-    const completedAtMs =
-      (resData?.completedAt as { toMillis?: () => number } | undefined)?.toMillis?.() ||
-      (resData?.updatedAt as { toMillis?: () => number } | undefined)?.toMillis?.() ||
-      0;
-    if (completedAtMs && Date.now() - completedAtMs > 30 * 24 * 3600 * 1000) {
+    const completedAtMs = toMs(resData?.completedAt);
+    if (completedAtMs === null) {
+      throw new ApiError(
+        400,
+        "REVIEW_WINDOW_UNAVAILABLE",
+        "Không xác định được thời điểm hoàn tất giao dịch để mở đánh giá."
+      );
+    }
+    if (Date.now() - completedAtMs > 30 * 24 * 3600 * 1000) {
       throw new ApiError(
         400,
         "REVIEW_WINDOW_EXPIRED",

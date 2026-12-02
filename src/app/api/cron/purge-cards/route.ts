@@ -49,6 +49,10 @@ const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 const PAGE_SIZE = 200;
 const MAX_PAGES = 5;
 
+function stripImageExt(path: string): string {
+  return path.replace(/\.(webp|jpg|jpeg)$/i, "");
+}
+
 export const GET = withApi(async (request: NextRequest) => {
   verifyCronRequest(request);
 
@@ -173,6 +177,18 @@ export const GET = withApi(async (request: NextRequest) => {
       });
       if (!files || files.length === 0) {
         nextStorageToken = undefined;
+        await cursorRef
+          .set(
+            {
+              storagePageToken: null,
+              lastRunAt: FieldValue.serverTimestamp(),
+              lastPurgedCount: purgedCount,
+              lastOrphanPurgedCount: orphanPurgedCount,
+              lastErrorsCount: errorsCount,
+            },
+            { merge: true }
+          )
+          .catch(() => undefined);
         break;
       }
 
@@ -186,9 +202,20 @@ export const GET = withApi(async (request: NextRequest) => {
         const userId = parts[2];
         if (!userId) continue;
 
+        // Tách riêng bước đọc Firestore: nếu đọc Firestore lỗi tạm thời, TUYỆT ĐỐI không xếp hàng xóa ảnh thẻ hợp lệ!
+        let verifSnap: FirebaseFirestore.DocumentSnapshot;
         try {
-          const verifSnap = await adminDb.collection("verifications").doc(userId).get();
+          verifSnap = await adminDb.collection("verifications").doc(userId).get();
+        } catch (readErr) {
+          errorsCount++;
+          console.error(
+            "[CRON_PURGE_CARDS] Lỗi đọc Firestore verifications (bỏ qua, không xóa file):",
+            redactErrorMessage(readErr)
+          );
+          continue;
+        }
 
+        try {
           if (!verifSnap.exists) {
             // Ảnh thẻ mồ côi (không có hồ sơ người dùng) > 24 giờ -> Xóa
             if (age > ONE_DAY_MS) {
@@ -197,9 +224,20 @@ export const GET = withApi(async (request: NextRequest) => {
             }
           } else {
             const vData = verifSnap.data() || {};
+            const storedCardPath =
+              typeof vData.cardStoragePath === "string" && vData.cardStoragePath
+                ? vData.cardStoragePath
+                : typeof vData.cardImagePath === "string" && vData.cardImagePath
+                ? vData.cardImagePath
+                : "";
+
+            // Đối chiếu theo phần gốc đường dẫn không phụ thuộc đuôi .webp/.jpg để không xóa nhầm ảnh đang dùng
+            const isSameCardAsset =
+              Boolean(storedCardPath) &&
+              stripImageExt(storedCardPath) === stripImageExt(file.path);
 
             // Nếu hồ sơ không còn trỏ đến file này nữa (file cũ sau khi người dùng tải lại ảnh) > 24h
-            if (vData.cardStoragePath !== file.path && age > ONE_DAY_MS) {
+            if (!isSameCardAsset && age > ONE_DAY_MS) {
               await deleteStorageObject(file.path);
               orphanPurgedCount++;
               continue;
@@ -226,7 +264,7 @@ export const GET = withApi(async (request: NextRequest) => {
           }
         } catch (itemErr) {
           errorsCount++;
-          console.error("[CRON_PURGE_CARDS] Lỗi kiểm tra file Storage:", redactErrorMessage(itemErr));
+          console.error("[CRON_PURGE_CARDS] Lỗi xóa file Storage:", redactErrorMessage(itemErr));
           await enqueueCardCleanupJob({
             targetPath: file.path,
             ownerUid: userId,

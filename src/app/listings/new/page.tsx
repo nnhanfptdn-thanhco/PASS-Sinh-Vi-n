@@ -29,10 +29,12 @@ import {
 } from "lucide-react";
 import { RequireVerified } from "@/components/auth/RequireVerified";
 import { authFetch } from "@/lib/firebase/client";
+import { extractApiError } from "@/lib/client/api-error";
 import { uploadMediaBlobWithTimeout, type IssuedIntentFile } from "@/lib/client/upload-media";
 import { compressListingImage } from "@/lib/image/compress";
 import { safeRandomId } from "@/lib/utils";
-import { todayVN, addDaysVN } from "@/lib/utils/date";
+import { todayVN, addDaysVN, formatDeadlineVN } from "@/lib/utils/date";
+import { MAX_PASS_DEADLINE_DAYS } from "@/lib/constants/listing";
 import categoriesData from "../../../../data/categories.json";
 
 interface UploadedImageItem {
@@ -57,6 +59,7 @@ async function createThumbBlob(
   quality = 0.72
 ): Promise<{ blob: Blob; contentType: "image/webp" | "image/jpeg"; ext: "webp" | "jpg" }> {
   const url = URL.createObjectURL(file);
+  let canvas: HTMLCanvasElement | null = null;
   try {
     const img = new Image();
     await new Promise<void>((resolve, reject) => {
@@ -75,7 +78,7 @@ async function createThumbBlob(
         h = maxEdge;
       }
     }
-    const canvas = document.createElement("canvas");
+    canvas = document.createElement("canvas");
     canvas.width = Math.max(1, w);
     canvas.height = Math.max(1, h);
     const ctx = canvas.getContext("2d");
@@ -84,21 +87,26 @@ async function createThumbBlob(
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
+    const activeCanvas = canvas;
     const webpBlob = await new Promise<Blob | null>((resolve) => {
-      canvas.toBlob((b) => resolve(b), "image/webp", quality);
+      activeCanvas.toBlob((b) => resolve(b), "image/webp", quality);
     });
     if (webpBlob && webpBlob.type === "image/webp") {
       return { blob: webpBlob, contentType: "image/webp", ext: "webp" };
     }
 
     const jpegBlob = await new Promise<Blob | null>((resolve) => {
-      canvas.toBlob((b) => resolve(b), "image/jpeg", quality);
+      activeCanvas.toBlob((b) => resolve(b), "image/jpeg", quality);
     });
     if (!jpegBlob) {
       throw new Error("Không thể tạo ảnh thu nhỏ JPEG/WebP trên trình duyệt này");
     }
     return { blob: jpegBlob, contentType: "image/jpeg", ext: "jpg" };
   } finally {
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
     URL.revokeObjectURL(url);
   }
 }
@@ -117,6 +125,22 @@ export default function NewListingPage() {
   // Form State
   const [imageItems, setImageItems] = React.useState<UploadedImageItem[]>([]);
   const [coverItemId, setCoverItemId] = React.useState<string | null>(null);
+  const reservedImageCountRef = React.useRef(0);
+  const previewUrlsRef = React.useRef<Set<string>>(new Set());
+
+  React.useEffect(() => {
+    const urls = previewUrlsRef.current;
+    return () => {
+      for (const u of Array.from(urls)) {
+        try {
+          URL.revokeObjectURL(u);
+        } catch {
+          // ignore
+        }
+      }
+      urls.clear();
+    };
+  }, []);
   const [title, setTitle] = React.useState("");
   const [categoryId, setCategoryId] = React.useState("dien-may");
   const [subcategory, setSubcategory] = React.useState("Quạt đứng / quạt bàn");
@@ -175,19 +199,29 @@ export default function NewListingPage() {
 
     if (!user?.uid) return;
     const draftKey = `listing_draft_${user.uid}`;
-    const draft = localStorage.getItem(draftKey);
+    let draft: string | null = null;
+    try {
+      draft = localStorage.getItem(draftKey);
+    } catch {
+      draft = null;
+    }
     if (draft) {
       try {
         const parsed = JSON.parse(draft);
-        if (parsed.title) setTitle(parsed.title);
+        if (parsed.title) setTitle(String(parsed.title).slice(0, 80));
         if (parsed.categoryId) setCategoryId(parsed.categoryId);
         if (parsed.subcategory) setSubcategory(parsed.subcategory);
         if (parsed.condition) setCondition(parsed.condition);
-        if (parsed.brandModel) setBrandModel(parsed.brandModel);
-        if (parsed.usageTime) setUsageTime(parsed.usageTime);
-        if (parsed.price !== undefined) setPrice(parsed.price);
-        if (parsed.description) setDescription(parsed.description);
-        if (parsed.publicMeetingPoint) setPublicMeetingPoint(parsed.publicMeetingPoint);
+        if (parsed.brandModel) setBrandModel(String(parsed.brandModel).slice(0, 80));
+        if (parsed.usageTime) setUsageTime(String(parsed.usageTime).slice(0, 80));
+        if (parsed.price !== undefined) {
+          const p = Math.trunc(Number(parsed.price) || 0);
+          if (p >= 0 && p <= 500_000_000) setPrice(p);
+        }
+        if (parsed.description) setDescription(String(parsed.description).slice(0, 2000));
+        if (parsed.publicMeetingPoint) {
+          setPublicMeetingPoint(String(parsed.publicMeetingPoint).slice(0, 200));
+        }
       } catch {
         // Bỏ qua lỗi draft
       }
@@ -198,37 +232,48 @@ export default function NewListingPage() {
   React.useEffect(() => {
     if (!user?.uid || typeof window === "undefined") return;
     const timer = setTimeout(() => {
-      localStorage.setItem(
-        `listing_draft_${user.uid}`,
-        JSON.stringify({
-          title,
-          price,
-          description,
-          categoryId,
-          subcategory,
-          condition,
-          brandModel,
-          usageTime,
-          publicMeetingPoint,
-        })
-      );
+      try {
+        localStorage.setItem(
+          `listing_draft_${user.uid}`,
+          JSON.stringify({
+            title,
+            price,
+            description,
+            categoryId,
+            subcategory,
+            condition,
+            brandModel,
+            usageTime,
+            publicMeetingPoint,
+          })
+        );
+      } catch {
+        // Bỏ qua nếu Safari Private Mode chặn localStorage
+      }
     }, 1200);
     return () => clearTimeout(timer);
   }, [user?.uid, title, price, description, categoryId, subcategory, condition, brandModel, usageTime, publicMeetingPoint]);
 
-  // Xử lý nén và tải ảnh lên Firebase Storage
+  // Xử lý nén và tải ảnh lên Cloudinary/Firebase Storage với khóa slot nguyên tử tối đa 10 ảnh
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || !user?.uid) return;
     setStepError(null);
 
-    const availableSlots = 10 - imageItems.length;
+    const availableSlots = Math.max(0, 10 - reservedImageCountRef.current);
     const filesToUpload = Array.from(files).slice(0, availableSlots);
     e.target.value = "";
+    if (filesToUpload.length === 0) {
+      setStepError("Bạn chỉ có thể tải lên tối đa 10 ảnh cho mỗi tin đăng.");
+      return;
+    }
+
+    reservedImageCountRef.current += filesToUpload.length;
 
     for (const file of filesToUpload) {
       const localId = safeRandomId("p");
       const previewUrl = URL.createObjectURL(file);
+      previewUrlsRef.current.add(previewUrl);
 
       const newItem: UploadedImageItem = {
         id: localId,
@@ -263,7 +308,13 @@ export default function NewListingPage() {
         });
         const intentJson = await intentRes.json().catch(() => null);
         if (!intentRes.ok || !intentJson?.files || intentJson.files.length < 2) {
-          throw new Error(intentJson?.error || "Không thể cấp quyền tải ảnh. Vui lòng kiểm tra hạn mức.");
+          throw new Error(
+            extractApiError(
+              intentJson,
+              "Không thể cấp quyền tải ảnh. Vui lòng kiểm tra hạn mức.",
+              intentRes.status
+            )
+          );
         }
 
         const issuedMainFile = intentJson.files[0] as IssuedIntentFile;
@@ -309,7 +360,13 @@ export default function NewListingPage() {
           });
           if (!finalizeRes.ok) {
             const finErr = await finalizeRes.json().catch(() => null);
-            throw new Error(finErr?.error || "Không thể xác nhận tệp ảnh trên hệ thống lưu trữ.");
+            throw new Error(
+              extractApiError(
+                finErr,
+                "Không thể xác nhận tệp ảnh trên hệ thống lưu trữ.",
+                finalizeRes.status
+              )
+            );
           }
         } catch (uploadErr) {
           if (uploadedPaths.length > 0) {
@@ -356,23 +413,28 @@ export default function NewListingPage() {
 
   const removeImage = async (index: number) => {
     const item = imageItems[index];
+    if (!item) return;
+    reservedImageCountRef.current = Math.max(0, reservedImageCountRef.current - 1);
     setImageItems((prev) => prev.filter((_, i) => i !== index));
-    if (item && coverItemId === item.id) {
+    if (coverItemId === item.id) {
       setCoverItemId(null);
     }
 
-    if (item) {
+    previewUrlsRef.current.delete(item.previewUrl);
+    try {
       URL.revokeObjectURL(item.previewUrl);
-      const targetPaths = [item.storagePath, item.thumbStoragePath].filter(
-        (p): p is string => Boolean(p && !p.startsWith("data/"))
-      );
-      if (targetPaths.length > 0) {
-        await authFetch("/api/uploads/cleanup", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sessionId: draftId, paths: targetPaths }),
-        }).catch(() => undefined);
-      }
+    } catch {
+      // ignore
+    }
+    const targetPaths = [item.storagePath, item.thumbStoragePath].filter(
+      (p): p is string => Boolean(p && !p.startsWith("data/"))
+    );
+    if (targetPaths.length > 0) {
+      await authFetch("/api/uploads/cleanup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: draftId, paths: targetPaths }),
+      }).catch(() => undefined);
     }
   };
 
@@ -394,8 +456,13 @@ export default function NewListingPage() {
       }
     }
     if (step === 2) {
-      if (title.trim().length < 10) {
+      const trimmedTitle = title.trim();
+      if (trimmedTitle.length < 10 || trimmedTitle.length > 80) {
         setStepError("Tên món đồ phải từ 10 đến 80 ký tự.");
+        return false;
+      }
+      if (description.trim().length > 2000) {
+        setStepError("Mô tả chi tiết tối đa 2000 ký tự.");
         return false;
       }
       if (!pledgeClean) {
@@ -404,16 +471,30 @@ export default function NewListingPage() {
       }
     }
     if (step === 3) {
-      if (price < 0 || price > 500000000) {
-        setStepError("Giá pass không hợp lệ (từ 0 đ đến 500.000.000 đ).");
+      if (!Number.isInteger(price) || price < 0 || price > 500000000) {
+        setStepError("Giá pass phải là số nguyên từ 0 đ đến 500.000.000 đ.");
         return false;
       }
-      if (originalPrice !== undefined && originalPrice < price) {
-        setStepError("Giá khi mua mới phải lớn hơn hoặc bằng giá pass.");
+      if (originalPrice !== undefined) {
+        if (!Number.isInteger(originalPrice) || originalPrice < price || originalPrice > 500000000) {
+          setStepError("Giá khi mua mới phải là số nguyên, lớn hơn hoặc bằng giá pass và không quá 500.000.000 đ.");
+          return false;
+        }
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(passDeadline)) {
+        setStepError("Hạn pass phải đúng định dạng ngày hợp lệ (YYYY-MM-DD).");
         return false;
       }
-      if (passDeadline < todayVN()) {
+      const today = todayVN();
+      const maxDeadline = addDaysVN(today, MAX_PASS_DEADLINE_DAYS);
+      if (passDeadline < today) {
         setStepError("Hạn pass không được là ngày trong quá khứ.");
+        return false;
+      }
+      if (passDeadline > maxDeadline) {
+        setStepError(
+          `Hạn pass chỉ được chọn trong khoảng từ hôm nay đến tối đa ${MAX_PASS_DEADLINE_DAYS} ngày tới (${formatDeadlineVN(maxDeadline)}).`
+        );
         return false;
       }
     }
@@ -422,12 +503,16 @@ export default function NewListingPage() {
         setStepError("Vui lòng chọn ít nhất một phương thức giao nhận.");
         return false;
       }
-      if (!publicMeetingPoint.trim() || publicMeetingPoint.trim().length < 3) {
-        setStepError("Vui lòng nhập điểm hẹn công khai (tối thiểu 3 ký tự).");
+      if (allowSellerShip && shipFee.trim().length > 100) {
+        setStepError("Ghi chú phí ship tối đa 100 ký tự.");
         return false;
       }
-      if (!exactAddress.trim() || exactAddress.trim().length < 3) {
-        setStepError("Vui lòng nhập địa chỉ phòng/nhà chính xác (dành cho người mua sau khi bạn duyệt giữ chỗ).");
+      if (publicMeetingPoint.trim().length < 3 || publicMeetingPoint.trim().length > 200) {
+        setStepError("Điểm hẹn công khai phải từ 3 đến 200 ký tự.");
+        return false;
+      }
+      if (exactAddress.trim().length < 3 || exactAddress.trim().length > 300) {
+        setStepError("Địa chỉ phòng/nhà chính xác phải từ 3 đến 300 ký tự.");
         return false;
       }
     }
@@ -441,9 +526,29 @@ export default function NewListingPage() {
     }
   };
 
-  const handleSubmit = async () => {
-    if (!validateStep(1) || !validateStep(2) || !validateStep(3) || !validateStep(4)) {
+  const handleStepNavigation = (targetStep: 1 | 2 | 3 | 4 | 5) => {
+    if (targetStep === currentStep) return;
+    if (targetStep < currentStep) {
+      setStepError(null);
+      setCurrentStep(targetStep);
       return;
+    }
+    for (let s = currentStep; s < targetStep; s++) {
+      if (!validateStep(s)) {
+        setCurrentStep(s as 1 | 2 | 3 | 4 | 5);
+        return;
+      }
+    }
+    setCurrentStep(targetStep);
+  };
+
+  const handleSubmit = async () => {
+    for (const stepNum of [1, 2, 3, 4] as const) {
+      if (!validateStep(stepNum)) {
+        setCurrentStep(stepNum);
+        window.scrollTo({ top: 0, behavior: "smooth" });
+        return;
+      }
     }
 
     if (!user) {
@@ -477,11 +582,11 @@ export default function NewListingPage() {
         condition,
         brandModel: brandModel.trim() || undefined,
         usageTime: usageTime.trim() || undefined,
-        defects: defects.trim() || undefined,
+        defects: noDefects ? undefined : defects.trim() || undefined,
         noDefects,
         description: description.trim() || "",
-        price: Number(price) || 0,
-        originalPrice: originalPrice ? Number(originalPrice) : undefined,
+        price: Math.trunc(Number(price) || 0),
+        originalPrice: originalPrice !== undefined ? Math.trunc(Number(originalPrice)) : undefined,
         negotiationType,
         urgentPass,
         passDeadline,
@@ -496,7 +601,7 @@ export default function NewListingPage() {
           sellerDelivery: allowSellerShip,
           carrierShipping: allowCarrier,
           campusDelivery,
-          shipFeeNote: shipFee.trim() || undefined,
+          shipFeeNote: allowSellerShip && shipFee.trim() ? shipFee.trim() : undefined,
         },
         itemDimensions: isBulky
           ? { weight: itemWeight.trim() || undefined, dimensions: itemDimensions.trim() || undefined }
@@ -515,16 +620,22 @@ export default function NewListingPage() {
       });
 
       if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.error?.message || errJson.error || "Không thể tạo tin đăng trên máy chủ.");
+        const errJson = await res.json().catch(() => null);
+        throw new Error(
+          extractApiError(errJson, "Không thể tạo tin đăng trên máy chủ.", res.status)
+        );
       }
 
       const resData = await res.json();
 
-      // Dọn dẹp nháp khi đã đăng thành công
+      // Dọn dẹp nháp khi đã đăng thành công (bọc try/catch chống lỗi Safari Private Mode)
       if (typeof window !== "undefined" && user?.uid) {
-        localStorage.removeItem(`listing_draft_${user.uid}`);
-        localStorage.removeItem("listing_draft");
+        try {
+          localStorage.removeItem(`listing_draft_${user.uid}`);
+          localStorage.removeItem("listing_draft");
+        } catch {
+          // ignore storage restrictions
+        }
       }
 
       router.push(`/listings/${resData.listingId}`);
@@ -569,11 +680,7 @@ export default function NewListingPage() {
                     ? "text-verified-border font-semibold"
                     : "text-text-muted"
                 }`}
-                onClick={() => {
-                  if (s.num < currentStep || validateStep(currentStep)) {
-                    setCurrentStep(s.num as 1 | 2 | 3 | 4 | 5);
-                  }
-                }}
+                onClick={() => handleStepNavigation(s.num as 1 | 2 | 3 | 4 | 5)}
               >
                 <div
                   className={`w-7 h-7 rounded-full flex items-center justify-center text-xs border-2 transition-all ${
@@ -612,7 +719,7 @@ export default function NewListingPage() {
                     <span>Bước 1: Ảnh Món Đồ Thực Tế</span>
                   </h3>
                   <p className="text-xs text-text-secondary mt-0.5">
-                    Tải từ 3 đến 10 ảnh. Bấm biểu tượng ngôi sao để chọn làm ảnh bìa.
+                    Tải từ 1 đến 10 ảnh. Bấm biểu tượng ngôi sao để chọn làm ảnh bìa.
                   </p>
                 </div>
                 <Badge variant={doneImages.length >= 1 ? "verified" : "urgent"}>
@@ -697,7 +804,7 @@ export default function NewListingPage() {
                     <input
                       type="file"
                       multiple
-                      accept="image/jpeg,image/png,image/webp"
+                      accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
                       className="hidden"
                       onChange={handleImageUpload}
                     />
@@ -745,9 +852,10 @@ export default function NewListingPage() {
               <Input
                 label="Tên món đồ (10 - 80 ký tự) *"
                 value={title}
+                maxLength={80}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder="Ví dụ: Quạt đứng Senko lồng sóc màu xám còn rất mới"
-                helperText="Không viết hoa toàn bộ, không chứa số điện thoại hoặc link web"
+                helperText={`${title.trim().length}/80 ký tự — Không viết hoa toàn bộ, không chứa số điện thoại hoặc link web`}
               />
 
               {/* Danh mục 2 cấp */}
@@ -823,12 +931,14 @@ export default function NewListingPage() {
                 <Input
                   label="Hãng sản xuất / Model (nếu có)"
                   value={brandModel}
+                  maxLength={80}
                   onChange={(e) => setBrandModel(e.target.value)}
                   placeholder="Ví dụ: Senko, Sharp, Casio, Sunhouse..."
                 />
                 <Input
                   label="Thời gian đã sử dụng (tùy chọn)"
                   value={usageTime}
+                  maxLength={80}
                   onChange={(e) => setUsageTime(e.target.value)}
                   placeholder="Ví dụ: 3 tháng, 1 học kỳ..."
                 />
@@ -856,6 +966,7 @@ export default function NewListingPage() {
                 {!noDefects && (
                   <Input
                     value={defects}
+                    maxLength={300}
                     onChange={(e) => setDefects(e.target.value)}
                     placeholder="Ví dụ: Vỏ hơi xước, mất nắp pin, dây nguồn hơi ngắn..."
                     helperText="Mô tả trung thực giúp bạn pass nhanh và nhận đánh giá 5 sao từ bạn học"
@@ -866,10 +977,11 @@ export default function NewListingPage() {
               {/* Mô tả chi tiết */}
               <div className="space-y-1.5">
                 <label className="block text-sm font-medium text-text-main">
-                  Mô tả chi tiết *
+                  Mô tả chi tiết
                 </label>
                 <textarea
                   value={description}
+                  maxLength={2000}
                   onChange={(e) => setDescription(e.target.value)}
                   rows={4}
                   placeholder="Mô tả lý do pass (chuyển trọ, đổi đồ mới...), chức năng hoạt động, tặng kèm thêm đồ gì..."
@@ -942,7 +1054,17 @@ export default function NewListingPage() {
                     max={500000000}
                     value={price === 0 ? "" : price}
                     placeholder="0 (Tặng miễn phí)"
-                    onChange={(e) => setPrice(Number(e.target.value) || 0)}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      if (raw === "") {
+                        setPrice(0);
+                        return;
+                      }
+                      const parsed = Math.trunc(Number(raw));
+                      if (Number.isFinite(parsed) && parsed >= 0) {
+                        setPrice(Math.min(500_000_000, parsed));
+                      }
+                    }}
                     className="w-full h-11 px-3 bg-surface border border-surface-border rounded-lg text-base font-bold text-primary focus:outline-none focus:ring-2 focus:ring-primary"
                   />
                   <span className="text-xs text-text-muted">
@@ -958,8 +1080,19 @@ export default function NewListingPage() {
                     type="number"
                     step={1000}
                     min={price}
-                    value={originalPrice || ""}
-                    onChange={(e) => setOriginalPrice(Number(e.target.value) || undefined)}
+                    max={500000000}
+                    value={originalPrice ?? ""}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      if (raw === "") {
+                        setOriginalPrice(undefined);
+                        return;
+                      }
+                      const parsed = Math.trunc(Number(raw));
+                      if (Number.isFinite(parsed) && parsed >= 0) {
+                        setOriginalPrice(Math.min(500_000_000, parsed));
+                      }
+                    }}
                     className="w-full h-11 px-3 bg-surface border border-surface-border rounded-lg text-sm text-text-main focus:outline-none focus:ring-2 focus:ring-primary"
                     placeholder="Ví dụ: 300000"
                   />
@@ -1027,7 +1160,7 @@ export default function NewListingPage() {
                   type="date"
                   disabled={urgentPass}
                   min={todayVN()}
-                  max={addDaysVN(todayVN(), 60)}
+                  max={addDaysVN(todayVN(), MAX_PASS_DEADLINE_DAYS)}
                   value={passDeadline}
                   onChange={(e) => setPassDeadline(e.target.value)}
                   className="w-full h-11 px-3 bg-surface border border-surface-border rounded-lg text-sm text-text-main disabled:bg-surface-muted disabled:text-text-muted focus:outline-none focus:ring-2 focus:ring-primary"
@@ -1035,7 +1168,7 @@ export default function NewListingPage() {
                 <span className="text-[11px] text-text-muted">
                   {urgentPass
                     ? "Đang bật chế độ 'Pass trong ngày': Hạn chót cố định là cuối ngày hôm nay."
-                    : "Tin đăng sẽ tự động kết thúc vào cuối ngày này (23:59 giờ VN)."}
+                    : `Chọn từ hôm nay đến tối đa ${MAX_PASS_DEADLINE_DAYS} ngày tới (hết hạn lúc 23:59 giờ VN).`}
                 </span>
               </div>
 
@@ -1144,6 +1277,7 @@ export default function NewListingPage() {
                 <Input
                   label="Ghi chú phí ship / khu vực giao"
                   value={shipFee}
+                  maxLength={100}
                   onChange={(e) => setShipFee(e.target.value)}
                   placeholder="Ví dụ: Freeship nội trường, 15k bán kính 3km..."
                   helperText="Nêu rõ mức phí để người mua không phải hỏi lại"
@@ -1155,6 +1289,7 @@ export default function NewListingPage() {
                 <Input
                   label="Điểm hẹn công khai (Hiển thị cho tất cả mọi người) *"
                   value={publicMeetingPoint}
+                  maxLength={200}
                   onChange={(e) => setPublicMeetingPoint(e.target.value)}
                   placeholder="Ví dụ: Cổng 1 trường ĐH, Cổng KTX Khu B, Thư viện trường..."
                   leftIcon={<Building className="w-4 h-4" />}
@@ -1164,6 +1299,7 @@ export default function NewListingPage() {
                 <Input
                   label="Địa chỉ phòng/nhà chính xác (BẢO MẬT - ẨN MẶC ĐỊNH) *"
                   value={exactAddress}
+                  maxLength={300}
                   onChange={(e) => setExactAddress(e.target.value)}
                   placeholder="Ví dụ: Phòng 402, Nhà B3 Ký túc xá / Số 12 ngõ 45 đường..."
                   leftIcon={<MapPin className="w-4 h-4 text-amber-600" />}
@@ -1188,12 +1324,14 @@ export default function NewListingPage() {
                     <Input
                       label="Kích thước ước tính (Dài x Rộng x Cao)"
                       value={itemDimensions}
+                      maxLength={80}
                       onChange={(e) => setItemDimensions(e.target.value)}
                       placeholder="120 x 60 x 75 cm"
                     />
                     <Input
                       label="Cân nặng ước tính"
                       value={itemWeight}
+                      maxLength={50}
                       onChange={(e) => setItemWeight(e.target.value)}
                       placeholder="Khoảng 15 kg (cần 2 người khiêng)"
                     />
@@ -1247,7 +1385,7 @@ export default function NewListingPage() {
                   urgent={urgentPass}
                   hasShipping={allowSellerShip || allowCarrier}
                   schoolName={profile?.schoolName || "Trường của bạn"}
-                  passDeadline={urgentPass ? "Hôm nay" : passDeadline}
+                  passDeadline={urgentPass ? "Hôm nay" : formatDeadlineVN(passDeadline)}
                   proximity="sameSchool"
                   campusDelivery={campusDelivery}
                   condition={condition}
@@ -1282,7 +1420,7 @@ export default function NewListingPage() {
                 </div>
                 <div className="flex justify-between">
                   <span>Số lượng ảnh:</span>
-                  <span className="font-semibold text-text-main">{doneImages.length} ảnh WebP đã tải</span>
+                  <span className="font-semibold text-text-main">{doneImages.length} ảnh đã tải</span>
                 </div>
               </div>
 

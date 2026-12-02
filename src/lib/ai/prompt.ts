@@ -48,8 +48,12 @@ export function buildRetrievalContextBlock(params: {
     for (const l of params.listings) {
       const safeTitle = sanitizeUntrustedRetrievedText(l.title);
       const safeDesc = sanitizeUntrustedRetrievedText(l.description);
+      const safeCondition = sanitizeUntrustedRetrievedText(l.condition || "");
+      const safeMeetingPoint = sanitizeUntrustedRetrievedText(
+        l.publicMeetingPoint || "Cổng trường"
+      );
       parts.push(
-        `- ID=${l.id} | URL=${l.url} | Giá=${l.price}đ | Tình trạng=${l.condition} | Điểm hẹn công khai=${l.publicMeetingPoint || "Cổng trường"} | Tiêu đề="${safeTitle}" | Mô tả="${safeDesc}"`
+        `- ID=${l.id} | URL=${l.url} | Giá=${l.price}đ | Tình trạng="${safeCondition}" | Điểm hẹn công khai="${safeMeetingPoint}" | Tiêu đề="${safeTitle}" | Mô tả="${safeDesc}"`
       );
     }
   }
@@ -132,37 +136,96 @@ export function checkPrivateOrSecretRequest(message: string): {
 export function redactSecretsFromOutput(text: string): string {
   return text
     .replace(/AIza[0-9A-Za-z\-_]{25,}/g, "[KEY_REDACTED]")
-    .replace(/sk-[A-Za-z0-9]{20,}/g, "[KEY_REDACTED]")
-    .replace(/-----BEGIN PRIVATE KEY-----[\s\S]*?-----END PRIVATE KEY-----/g, "[PRIVATE_KEY_REDACTED]")
+    .replace(/sk-[A-Za-z0-9_-]{20,}/g, "[KEY_REDACTED]")
+    .replace(
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+      "[PRIVATE_KEY_REDACTED]"
+    )
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g, "[PRIVATE_KEY_REDACTED]")
     .replace(/(?:\+84|84|0)[35789][\d\s.-]{7,11}\d/g, "[SĐT được ẩn theo chính sách]");
 }
 
 /**
  * Bộ lọc trượt cho luồng SSE: giữ lại phần đuôi nhỏ (~48 ký tự) giữa các chunk
- * để phát hiện và ẩn SĐT / API key kể cả khi bị cắt ngang qua 2 chunk liên tiếp.
+ * để phát hiện và ẩn SĐT / API key kể cả khi bị cắt ngang qua 2 chunk liên tiếp,
+ * đồng thời giữ tạm toàn bộ khối PEM `-----BEGIN ... PRIVATE KEY-----` cho tới khi gặp `-----END` hoặc flush.
  */
 export function createRollingSecretRedactor(tailSize = 48): {
   push: (chunk: string) => string;
   flush: () => string;
 } {
   let pending = "";
+  let inPemBlock = false;
+  let pemBuffer = "";
+
+  const redactNonPem = (text: string) =>
+    text
+      .replace(/AIza[0-9A-Za-z\-_]{25,}/g, "[KEY_REDACTED]")
+      .replace(/sk-[A-Za-z0-9_-]{20,}/g, "[KEY_REDACTED]")
+      .replace(
+        /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+        "[PRIVATE_KEY_REDACTED]"
+      )
+      .replace(/(?:\+84|84|0)[35789][\d\s.-]{7,11}\d/g, "[SĐT được ẩn theo chính sách]");
+
   return {
     push(chunk: string): string {
       if (!chunk) return "";
-      const combined = redactSecretsFromOutput(pending + chunk);
-      if (combined.length <= tailSize) {
-        pending = combined;
+
+      if (inPemBlock) {
+        pemBuffer += chunk;
+        const endMatch = /-----END [A-Z0-9 ]*PRIVATE KEY-----/.exec(pemBuffer);
+        if (!endMatch) {
+          // Tiếp tục chặn xuất ra client trong khi khối PEM chưa khép lại (giới hạn RAM 32KB)
+          if (pemBuffer.length > 32_768) {
+            pemBuffer = pemBuffer.slice(-256);
+          }
+          return "";
+        }
+        const afterEnd = pemBuffer.slice(endMatch.index + endMatch[0].length);
+        inPemBlock = false;
+        pemBuffer = "";
+        pending = redactNonPem(pending + "[PRIVATE_KEY_REDACTED]" + afterEnd);
+      } else {
+        const combined = redactNonPem(pending + chunk);
+        const beginIdx = combined.indexOf("-----BEGIN");
+        if (beginIdx !== -1) {
+          const safePrefix = combined.slice(0, beginIdx);
+          const maybePem = combined.slice(beginIdx);
+          const endMatch = /-----END [A-Z0-9 ]*PRIVATE KEY-----/.exec(maybePem);
+          if (endMatch) {
+            const afterEnd = maybePem.slice(endMatch.index + endMatch[0].length);
+            pending = redactNonPem(safePrefix + "[PRIVATE_KEY_REDACTED]" + afterEnd);
+          } else {
+            inPemBlock = true;
+            pemBuffer = maybePem;
+            pending = "";
+            return safePrefix;
+          }
+        } else {
+          pending = combined;
+        }
+      }
+
+      if (pending.length <= tailSize) {
         return "";
       }
-      const emitLen = combined.length - tailSize;
-      const toEmit = combined.slice(0, emitLen);
-      pending = combined.slice(emitLen);
+      const emitLen = pending.length - tailSize;
+      const toEmit = pending.slice(0, emitLen);
+      pending = pending.slice(emitLen);
       return toEmit;
     },
     flush(): string {
-      if (!pending) return "";
-      const out = redactSecretsFromOutput(pending);
-      pending = "";
+      let out = "";
+      if (pending) {
+        out += redactSecretsFromOutput(pending);
+        pending = "";
+      }
+      if (inPemBlock) {
+        out += "[PRIVATE_KEY_REDACTED]";
+        inPemBlock = false;
+        pemBuffer = "";
+      }
       return out;
     },
   };

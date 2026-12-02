@@ -12,9 +12,22 @@ export function ThemeToggle({ showPaletteSwitcher = false }: ThemeToggleProps) {
   const [palette, setPalette] = React.useState<"emerald" | "ocean">("emerald");
 
   React.useEffect(() => {
-    // Check saved mode or system preference
-    const savedTheme = localStorage.getItem("theme");
-    const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+    let savedTheme: string | null = null;
+    let savedPalette: "emerald" | "ocean" = "emerald";
+    try {
+      savedTheme = localStorage.getItem("theme");
+      const rawPalette = localStorage.getItem("palette");
+      if (rawPalette === "emerald" || rawPalette === "ocean") {
+        savedPalette = rawPalette;
+      }
+    } catch {
+      // Safari Private Mode hoặc chính sách chặn storage
+    }
+
+    const prefersDark =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-color-scheme: dark)").matches;
     const initialDark = savedTheme === "dark" || (!savedTheme && prefersDark);
     setIsDark(initialDark);
     if (initialDark) {
@@ -23,8 +36,6 @@ export function ThemeToggle({ showPaletteSwitcher = false }: ThemeToggleProps) {
       document.documentElement.classList.remove("dark");
     }
 
-    // Check saved palette
-    const savedPalette = (localStorage.getItem("palette") as "emerald" | "ocean") || "emerald";
     setPalette(savedPalette);
     document.documentElement.setAttribute("data-theme", savedPalette);
   }, []);
@@ -34,17 +45,29 @@ export function ThemeToggle({ showPaletteSwitcher = false }: ThemeToggleProps) {
     setIsDark(nextDark);
     if (nextDark) {
       document.documentElement.classList.add("dark");
-      localStorage.setItem("theme", "dark");
+      try {
+        localStorage.setItem("theme", "dark");
+      } catch {
+        // ignore storage restrictions
+      }
     } else {
       document.documentElement.classList.remove("dark");
-      localStorage.setItem("theme", "light");
+      try {
+        localStorage.setItem("theme", "light");
+      } catch {
+        // ignore storage restrictions
+      }
     }
   };
 
   const switchPalette = (newPalette: "emerald" | "ocean") => {
     setPalette(newPalette);
     document.documentElement.setAttribute("data-theme", newPalette);
-    localStorage.setItem("palette", newPalette);
+    try {
+      localStorage.setItem("palette", newPalette);
+    } catch {
+      // ignore storage restrictions
+    }
   };
 
   return (

@@ -4,7 +4,9 @@ import * as React from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/lib/auth/AuthContext";
 import { authFetch } from "@/lib/firebase/client";
+import { extractApiError } from "@/lib/client/api-error";
 import { uploadMediaBlobWithTimeout, type IssuedIntentFile } from "@/lib/client/upload-media";
+import { validateDisplayName } from "@/lib/utils/contact-filter";
 import { RequireAuth } from "@/components/auth/RequireAuth";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
@@ -28,21 +30,22 @@ import wardsData from "../../../../data/communes_wards.json";
 
 const UPLOAD_TIMEOUT_MS = 20_000;
 const API_TIMEOUT_MS = 20_000;
+const VALID_PROVINCE_CODES = new Set(provincesData.map((p) => p.code));
 
-function extractApiError(json: unknown, status: number): string {
-  const j = json as {
-    error?: unknown;
-    message?: unknown;
-    issues?: Array<{ message?: string }>;
-  } | null;
-  if (Array.isArray(j?.issues) && j.issues.length > 0 && typeof j.issues[0]?.message === "string") {
-    return j.issues[0].message;
-  }
-  if (typeof j?.error === "string") return j.error;
-  const nested = j?.error as { message?: unknown } | undefined;
-  if (typeof nested?.message === "string") return nested.message;
-  if (typeof j?.message === "string") return j.message;
-  return `Máy chủ từ chối hồ sơ (HTTP ${status}). Vui lòng thử lại.`;
+function resolveValidProvinceAndWard(
+  rawProvinceCode?: string,
+  rawWardCode?: string
+): { provinceCode: string; wardCode: string } {
+  const provinceCode =
+    rawProvinceCode && VALID_PROVINCE_CODES.has(rawProvinceCode)
+      ? rawProvinceCode
+      : provincesData[0]?.code || "79";
+  const provinceWards = wardsData.filter((w) => w.provinceCode === provinceCode);
+  const wardCode =
+    rawWardCode && provinceWards.some((w) => w.code === rawWardCode)
+      ? rawWardCode
+      : provinceWards[0]?.code || "";
+  return { provinceCode, wardCode };
 }
 
 function normalizePhoneInput(raw: string): string {
@@ -63,6 +66,14 @@ function OnboardingContent() {
   const [consentPDP, setConsentPDP] = React.useState(false);
 
   // Bước 2: Thông tin hồ sơ sinh viên
+  const initialLocation = React.useMemo(
+    () =>
+      resolveValidProvinceAndWard(
+        universitiesData[0]?.provinceCode,
+        universitiesData[0]?.wardCode
+      ),
+    []
+  );
   const [formData, setFormData] = React.useState({
     realName: user?.displayName || "",
     displayName: user?.displayName || "",
@@ -73,8 +84,8 @@ function OnboardingContent() {
     studentId: "",
     zaloPhone: "",
     altPhone: "",
-    provinceCode: universitiesData[0]?.provinceCode || "79",
-    wardCode: universitiesData[0]?.wardCode || "27139",
+    provinceCode: initialLocation.provinceCode,
+    wardCode: initialLocation.wardCode,
     dormOrAddress: "",
     isGraduating: false,
   });
@@ -85,18 +96,23 @@ function OnboardingContent() {
   const [qualityCheck, setQualityCheck] = React.useState<ImageQualityCheck | null>(null);
   const [consentCardPrivacy, setConsentCardPrivacy] = React.useState(false);
   const [submitError, setSubmitError] = React.useState<string | null>(null);
+  const [isDraggingCard, setIsDraggingCard] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
 
-  // Tự gợi ý tỉnh/phường khi chọn trường
+  // Tự gợi ý tỉnh/phường hợp lệ khi chọn trường
   const handleSchoolChange = (code: string) => {
     const selectedSchool = universitiesData.find((s) => s.code === code);
     if (selectedSchool) {
+      const resolved = resolveValidProvinceAndWard(
+        selectedSchool.provinceCode,
+        selectedSchool.wardCode
+      );
       setFormData((prev) => ({
         ...prev,
         schoolCode: code,
         campusId: selectedSchool.campuses[0]?.id || "c1",
-        provinceCode: selectedSchool.provinceCode,
-        wardCode: selectedSchool.wardCode,
+        provinceCode: resolved.provinceCode,
+        wardCode: resolved.wardCode,
       }));
     }
   };
@@ -115,22 +131,51 @@ function OnboardingContent() {
         )
       );
       if (detected) {
+        const resolved = resolveValidProvinceAndWard(
+          detected.provinceCode,
+          detected.wardCode
+        );
         setFormData((prev) => ({
           ...prev,
           schoolCode: detected.code,
           campusId: detected.campuses[0]?.id || "c1",
-          provinceCode: detected.provinceCode,
-          wardCode: detected.wardCode,
+          provinceCode: resolved.provinceCode,
+          wardCode: resolved.wardCode,
         }));
       }
     }
   }, [user?.email]);
 
-  const handleImageSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
+  const validateStep2 = (): string | null => {
+    const realName = formData.realName.trim();
+    const displayName = formData.displayName.trim();
+    const studentId = formData.studentId.trim();
+    const cleanZalo = normalizePhoneInput(formData.zaloPhone);
+    const cleanAlt = normalizePhoneInput(formData.altPhone);
 
+    if (realName.length < 2 || realName.length > 80) {
+      return "Họ và tên thật phải từ 2 đến 80 ký tự.";
+    }
+    const displayCheck = validateDisplayName(displayName);
+    if (!displayCheck.valid) {
+      return displayCheck.error || "Tên hiển thị công khai không hợp lệ.";
+    }
+    if (!/^[A-Za-z0-9\-_.]{3,32}$/.test(studentId)) {
+      return "Mã số sinh viên (MSSV) từ 3 đến 32 ký tự và chỉ gồm chữ, số hoặc dấu - _ .";
+    }
+    if (!/^(0|\+84)[35789][0-9]{8}$/.test(cleanZalo)) {
+      return "Số Zalo không đúng định dạng Việt Nam (ví dụ: 0912345678).";
+    }
+    if (cleanAlt && !/^(0|\+84)[35789][0-9]{8}$/.test(cleanAlt)) {
+      return "Số điện thoại gọi phụ không đúng định dạng Việt Nam.";
+    }
+    if (!formData.provinceCode || !VALID_PROVINCE_CODES.has(formData.provinceCode)) {
+      return "Vui lòng chọn Tỉnh / Thành phố đang ở hợp lệ.";
+    }
+    return null;
+  };
+
+  const processSelectedCardFile = async (file: File) => {
     try {
       setSubmitError(null);
       const result = await compressAndAnalyzeImage(file, 800, 0.75);
@@ -139,8 +184,24 @@ function OnboardingContent() {
       setQualityCheck(result.quality);
     } catch (err) {
       console.error("Lỗi nén ảnh thẻ:", err);
-      setSubmitError("Không thể đọc tệp ảnh. Vui lòng chọn ảnh định dạng JPG/PNG hợp lệ.");
+      setSubmitError("Không thể đọc tệp ảnh. Vui lòng chọn ảnh định dạng JPG/PNG/WebP hợp lệ.");
     }
+  };
+
+  const handleImageSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    await processSelectedCardFile(file);
+  };
+
+  const handleCardDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDraggingCard(false);
+    const file = e.dataTransfer.files?.[0];
+    if (!file) return;
+    await processSelectedCardFile(file);
   };
 
   const handleSubmitVerification = async () => {
@@ -150,18 +211,16 @@ function OnboardingContent() {
       setSubmitError("Vui lòng đăng nhập trước khi gửi hồ sơ xác minh.");
       return;
     }
+    const step2Err = validateStep2();
+    if (step2Err) {
+      setSubmitError(step2Err);
+      setStep(2);
+      return;
+    }
     const cleanZaloPhone = normalizePhoneInput(formData.zaloPhone);
     const cleanAltPhone = normalizePhoneInput(formData.altPhone);
-    if (!cardImageBlob || !formData.studentId.trim() || !cleanZaloPhone) {
-      setSubmitError("Vui lòng điền đầy đủ các mục bắt buộc và tải ảnh thẻ.");
-      return;
-    }
-    if (!/^(0|\+84)[35789][0-9]{8}$/.test(cleanZaloPhone)) {
-      setSubmitError("Số Zalo không đúng định dạng Việt Nam (ví dụ: 0912345678).");
-      return;
-    }
-    if (cleanAltPhone && !/^(0|\+84)[35789][0-9]{8}$/.test(cleanAltPhone)) {
-      setSubmitError("Số điện thoại phụ không đúng định dạng Việt Nam.");
+    if (!cardImageBlob) {
+      setSubmitError("Vui lòng tải lên ảnh mặt trước thẻ sinh viên.");
       return;
     }
     const mime =
@@ -175,17 +234,16 @@ function OnboardingContent() {
     submitLock.current = true;
     setIsSubmitting(true);
     let uploadedSessionId = "";
-    let uploadedCardPath = "";
 
     const cleanupCardUpload = async () => {
-      if (!uploadedSessionId || !uploadedCardPath) return;
+      if (!uploadedSessionId) return;
+      const sid = uploadedSessionId;
+      uploadedSessionId = "";
       await authFetch("/api/uploads/cleanup", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId: uploadedSessionId, paths: [uploadedCardPath] }),
+        body: JSON.stringify({ sessionId: sid }),
       }).catch(() => undefined);
-      uploadedSessionId = "";
-      uploadedCardPath = "";
     };
 
     try {
@@ -199,14 +257,15 @@ function OnboardingContent() {
       });
       const intentJson = await intentRes.json().catch(() => null);
       if (!intentRes.ok || !intentJson?.sessionId || !intentJson?.files?.[0]?.path) {
-        throw new Error(extractApiError(intentJson, intentRes.status));
+        throw new Error(
+          extractApiError(intentJson, "Không thể cấp quyền tải ảnh thẻ.", intentRes.status)
+        );
       }
 
       const sessionId = String(intentJson.sessionId);
       const issuedCardFile = intentJson.files[0] as IssuedIntentFile;
       const cardStoragePath = String(issuedCardFile.path);
       uploadedSessionId = sessionId;
-      uploadedCardPath = cardStoragePath;
 
       try {
         await uploadMediaBlobWithTimeout({
@@ -223,7 +282,9 @@ function OnboardingContent() {
         });
         if (!finalizeRes.ok) {
           const finErr = await finalizeRes.json().catch(() => null);
-          throw new Error(extractApiError(finErr, finalizeRes.status));
+          throw new Error(
+            extractApiError(finErr, "Không thể xác nhận ảnh thẻ trên máy chủ.", finalizeRes.status)
+          );
         }
       } catch (storageErr) {
         await cleanupCardUpload();
@@ -260,10 +321,11 @@ function OnboardingContent() {
         const code = (json as { code?: string; error?: { code?: string } } | null)?.code
           ?? (json as { error?: { code?: string } } | null)?.error?.code;
         if (code === "VERIFICATION_PENDING") { setSuccessMessage(true); return; } // đã có hồ sơ đang chờ
-        throw new Error(extractApiError(json, res.status));
+        throw new Error(
+          extractApiError(json, "Máy chủ từ chối hồ sơ xác minh.", res.status)
+        );
       }
       uploadedSessionId = "";
-      uploadedCardPath = "";
       setSuccessMessage(true); // CHỈ khi server trả 2xx
     } catch (err) {
       await cleanupCardUpload();
@@ -453,6 +515,7 @@ function OnboardingContent() {
               <Input
                 label="Họ và tên thật (như trên thẻ SV) *"
                 value={formData.realName}
+                maxLength={80}
                 onChange={(e) =>
                   setFormData({ ...formData, realName: e.target.value })
                 }
@@ -461,6 +524,7 @@ function OnboardingContent() {
               <Input
                 label="Tên hiển thị công khai *"
                 value={formData.displayName}
+                maxLength={60}
                 onChange={(e) =>
                   setFormData({ ...formData, displayName: e.target.value })
                 }
@@ -489,11 +553,15 @@ function OnboardingContent() {
                   onChange={(e) => {
                     const cid = e.target.value;
                     const c = currentSchool.campuses.find((camp) => camp.id === cid);
+                    const resolved = resolveValidProvinceAndWard(
+                      c?.provinceCode || formData.provinceCode,
+                      c?.wardCode || formData.wardCode
+                    );
                     setFormData((prev) => ({
                       ...prev,
                       campusId: cid,
-                      provinceCode: c?.provinceCode || prev.provinceCode,
-                      wardCode: c?.wardCode || prev.wardCode,
+                      provinceCode: resolved.provinceCode,
+                      wardCode: resolved.wardCode,
                     }));
                   }}
                   className="w-full h-10 px-3 bg-surface border border-surface-border rounded-lg text-sm text-text-main focus:outline-none focus:ring-2 focus:ring-primary"
@@ -511,6 +579,7 @@ function OnboardingContent() {
               <Input
                 label="Khoa / Ngành học"
                 value={formData.faculty}
+                maxLength={100}
                 onChange={(e) =>
                   setFormData({ ...formData, faculty: e.target.value })
                 }
@@ -519,6 +588,7 @@ function OnboardingContent() {
               <Input
                 label="Khóa học"
                 value={formData.studentClass}
+                maxLength={50}
                 onChange={(e) =>
                   setFormData({ ...formData, studentClass: e.target.value })
                 }
@@ -527,6 +597,7 @@ function OnboardingContent() {
               <Input
                 label="Mã số sinh viên (MSSV) *"
                 value={formData.studentId}
+                maxLength={32}
                 onChange={(e) =>
                   setFormData({ ...formData, studentId: e.target.value })
                 }
@@ -540,6 +611,7 @@ function OnboardingContent() {
                 label="Số Zalo liên hệ chính (bắt buộc) *"
                 type="tel"
                 inputMode="tel"
+                maxLength={15}
                 value={formData.zaloPhone}
                 onChange={(e) =>
                   setFormData({ ...formData, zaloPhone: e.target.value })
@@ -551,6 +623,7 @@ function OnboardingContent() {
                 label="Số điện thoại gọi (tùy chọn)"
                 type="tel"
                 inputMode="tel"
+                maxLength={15}
                 value={formData.altPhone}
                 onChange={(e) =>
                   setFormData({ ...formData, altPhone: e.target.value })
@@ -620,6 +693,7 @@ function OnboardingContent() {
             <Input
               label="Ký túc xá hoặc khu trọ gần trường (tùy chọn)"
               value={formData.dormOrAddress}
+              maxLength={200}
               onChange={(e) =>
                 setFormData({ ...formData, dormOrAddress: e.target.value })
               }
@@ -657,9 +731,17 @@ function OnboardingContent() {
               <Button
                 variant="primary"
                 size="md"
-                disabled={!formData.realName || !formData.studentId || !formData.zaloPhone}
+                disabled={!formData.realName.trim() || !formData.displayName.trim() || !formData.studentId.trim() || !formData.zaloPhone.trim()}
                 rightIcon={<ArrowRight className="w-4 h-4" />}
-                onClick={() => setStep(3)}
+                onClick={() => {
+                  const err = validateStep2();
+                  if (err) {
+                    setSubmitError(err);
+                    return;
+                  }
+                  setSubmitError(null);
+                  setStep(3);
+                }}
               >
                 Tiếp Tục Bước 3
               </Button>
@@ -684,10 +766,25 @@ function OnboardingContent() {
               </div>
             </div>
 
-            {/* Khung tải ảnh */}
+            {/* Khung tải ảnh (hỗ trợ bấm chọn và kéo thả an toàn) */}
             <div
               onClick={() => fileInputRef.current?.click()}
-              className="border-2 border-dashed border-surface-border hover:border-primary rounded-2xl p-6 flex flex-col items-center justify-center gap-3 cursor-pointer bg-surface hover:bg-surface-muted/50 transition-colors"
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (!isDraggingCard) setIsDraggingCard(true);
+              }}
+              onDragLeave={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setIsDraggingCard(false);
+              }}
+              onDrop={handleCardDrop}
+              className={`border-2 border-dashed rounded-2xl p-6 flex flex-col items-center justify-center gap-3 cursor-pointer transition-colors ${
+                isDraggingCard
+                  ? "border-primary bg-primary-light/50"
+                  : "border-surface-border hover:border-primary bg-surface hover:bg-surface-muted/50"
+              }`}
             >
               <input
                 ref={fileInputRef}
@@ -740,7 +837,15 @@ function OnboardingContent() {
                     </span>
                   </div>
                 )}
-                {!qualityCheck.isBlurry && !qualityCheck.isTooDark && (
+                {qualityCheck.isTooBright && (
+                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg flex items-center gap-2 text-xs text-amber-800 dark:bg-amber-950/60 dark:text-amber-200 dark:border-amber-800">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>
+                      Cảnh báo: Ảnh bị lóa sáng (độ sáng {qualityCheck.luminance}/255). Hãy nghiêng thẻ tránh ánh đèn trực tiếp để rõ chữ và MSSV.
+                    </span>
+                  </div>
+                )}
+                {!qualityCheck.isBlurry && !qualityCheck.isTooDark && !qualityCheck.isTooBright && (
                   <div className="p-3 bg-green-50 border border-green-200 rounded-lg flex items-center gap-2 text-xs text-green-800 dark:bg-green-950/60 dark:text-green-200 dark:border-green-800">
                     <Check className="w-4 h-4 text-green-600 shrink-0" />
                     <span>

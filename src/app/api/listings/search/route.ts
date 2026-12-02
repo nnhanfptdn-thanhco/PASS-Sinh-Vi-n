@@ -57,6 +57,22 @@ export const GET = withApi(async (req: NextRequest) => {
   const minPrice = num(searchParams.get("minPrice"));
   const maxPrice = num(searchParams.get("maxPrice"));
 
+  if (minPrice !== undefined && maxPrice !== undefined && minPrice > maxPrice) {
+    return NextResponse.json(
+      {
+        items: [],
+        nextCursor: null,
+        count: 0,
+      },
+      {
+        status: 200,
+        headers: {
+          "Cache-Control": "public, s-maxage=30, stale-while-revalidate=60",
+        },
+      }
+    );
+  }
+
   const categoryRaw = searchParams.get("category")?.slice(0, 64) || undefined;
   const schoolRaw = searchParams.get("school")?.slice(0, 64) || undefined;
   const provinceRaw = searchParams.get("province")?.slice(0, 64) || undefined;

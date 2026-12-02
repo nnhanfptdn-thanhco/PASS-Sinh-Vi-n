@@ -60,6 +60,18 @@ export const POST = withApi(async (req: NextRequest) => {
     throw new ApiError(403, "FORBIDDEN_APPEAL", "Bạn chỉ có thể gửi kháng nghị cho chính tài khoản của bạn.");
   }
 
+  if (
+    targetType === "account" &&
+    auth.accountStatus !== "banned" &&
+    auth.accountStatus !== "disabled"
+  ) {
+    throw new ApiError(
+      400,
+      "ACCOUNT_NOT_RESTRICTED",
+      "Tài khoản của bạn hiện đang hoạt động bình thường, không cần gửi kháng nghị mở khóa."
+    );
+  }
+
   await consumeRateLimit({
     scope: "appeal",
     key: userId,
@@ -94,13 +106,32 @@ export const POST = withApi(async (req: NextRequest) => {
       if (listingSnap.data()?.sellerId !== userId) {
         throw new ApiError(403, "FORBIDDEN_APPEAL", "Bạn chỉ có thể gửi kháng nghị cho tin đăng của chính bạn.");
       }
+      if (listingSnap.data()?.status !== "hidden_by_admin") {
+        throw new ApiError(
+          400,
+          "LISTING_NOT_HIDDEN_BY_ADMIN",
+          "Chỉ có thể gửi kháng nghị cho tin đăng đã bị Quản trị viên ẩn."
+        );
+      }
     }
 
-    if (lockSnap.exists || !existingPendingSnap.empty) {
+    // Nếu đã có bản ghi khóa cũ từ lần kháng nghị trước, kiểm tra xem kháng nghị cũ còn ở trạng thái pending hay đã được xử lý xong
+    let hasActiveLock = false;
+    if (lockSnap.exists) {
+      const prevAppealId = String(lockSnap.data()?.appealId || "");
+      if (prevAppealId) {
+        const prevAppealSnap = await tx.get(adminDb.collection("appeals").doc(prevAppealId));
+        if (prevAppealSnap.exists && prevAppealSnap.data()?.status === "pending") {
+          hasActiveLock = true;
+        }
+      }
+    }
+
+    if (hasActiveLock || !existingPendingSnap.empty) {
       throw new ApiError(409, "APPEAL_ALREADY_PENDING", "Kháng nghị của bạn cho mục này đang chờ xét duyệt.");
     }
 
-    tx.create(lockRef, {
+    tx.set(lockRef, {
       appealId: appealRef.id,
       userId,
       targetType,

@@ -4,6 +4,7 @@ import * as React from "react";
 import { useSearchParams } from "next/navigation";
 import { useAuth } from "@/lib/auth/AuthContext";
 import { authFetch } from "@/lib/firebase/client";
+import { extractApiError } from "@/lib/client/api-error";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
 import { HelpCircle, Send, CheckCircle2, ShieldAlert, AlertTriangle } from "lucide-react";
@@ -61,11 +62,7 @@ function SupportContent() {
       });
       const json = await res.json().catch(() => null);
       if (!res.ok) {
-        const msg =
-          typeof json?.error === "string"
-            ? json.error
-            : json?.issues?.[0]?.message || `Không thể gửi đơn kháng nghị (HTTP ${res.status}).`;
-        setSubmitError(msg);
+        setSubmitError(extractApiError(json, "Không thể gửi đơn kháng nghị.", res.status));
         return;
       }
       setSubmitted(true);
@@ -148,6 +145,7 @@ function SupportContent() {
                   label="Mã tin đăng bị ẩn *"
                   value={targetId}
                   onChange={(e) => setTargetId(e.target.value)}
+                  maxLength={128}
                   placeholder="Ví dụ: nhập mã ID tin đăng từ trang Quản lý tin"
                   required
                 />
@@ -178,6 +176,7 @@ function SupportContent() {
                   value={note}
                   onChange={(e) => setNote(e.target.value)}
                   rows={4}
+                  maxLength={1000}
                   required
                   placeholder="Trình bày rõ các điểm bạn cho rằng có sự nhầm lẫn để ban quản trị đối chiếu..."
                   className="w-full p-3 bg-surface border border-surface-border rounded-lg text-text-main placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-primary text-xs"

@@ -16,6 +16,8 @@ import { useAuth } from "@/lib/auth/AuthContext";
 import { RequireAuth } from "@/components/auth/RequireAuth";
 import { Button } from "@/components/ui/Button";
 import { Badge } from "@/components/ui/Badge";
+import { Modal } from "@/components/ui/Modal";
+import { extractApiError } from "@/lib/client/api-error";
 import { formatCurrencyVND } from "@/lib/utils";
 import { isPastDeadline } from "@/lib/utils/date";
 import {
@@ -29,6 +31,7 @@ import {
   AlertTriangle,
   PackageCheck,
   ShieldAlert,
+  Loader2,
 } from "lucide-react";
 
 interface ListingDoc {
@@ -39,6 +42,7 @@ interface ListingDoc {
   coverImage?: string;
   images?: string[];
   status: "active" | "reserved" | "sold" | "hidden_by_seller" | "hidden_by_admin" | "expired";
+  operationStatus?: string | null;
   viewsCount?: number;
   favoritesCount?: number;
   passDeadline: string;
@@ -177,12 +181,18 @@ export default function MyListingsPage() {
         body: JSON.stringify({ listingId, action }),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
       if (!res.ok) {
-        throw new Error(data.error || "Thao tác thất bại. Vui lòng thử lại.");
+        throw new Error(extractApiError(data, "Thao tác thất bại. Vui lòng thử lại.", res.status));
       }
 
-      setActionSuccess(data.message || "Cập nhật thành công!");
+      if (res.status === 202 || data?.pending === true) {
+        setActionSuccess(
+          data?.message || "Yêu cầu đang được xử lý nền, trạng thái tin sẽ tự cập nhật sau giây lát."
+        );
+      } else {
+        setActionSuccess(data?.message || "Cập nhật thành công!");
+      }
       // Tự tắt thông báo thành công sau 4 giây
       setTimeout(() => setActionSuccess(null), 4000);
     } catch (err: unknown) {
@@ -351,6 +361,8 @@ export default function MyListingsPage() {
             {currentTabListings.map((item) => {
               const isOverdue = isPastDeadline(item.passDeadline, now);
               const isBusy = busyListingId === item.id;
+              const isOperationPending = Boolean(item.operationStatus);
+              const isDisabled = isBusy || isOperationPending;
               const imageUrl = item.coverThumb || item.coverImage || item.images?.[0] || "";
 
               return (
@@ -400,6 +412,12 @@ export default function MyListingsPage() {
                         )}
                         {(item.status === "expired" || (item.status === "active" && isOverdue)) && (
                           <Badge variant="urgent">Đã hết hạn</Badge>
+                        )}
+                        {isOperationPending && (
+                          <Badge variant="default" className="inline-flex items-center gap-1">
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                            <span>Đang xử lý...</span>
+                          </Badge>
                         )}
                         <span className="text-[11px] text-text-muted flex items-center gap-1">
                           <Clock className="w-3 h-3" />
@@ -454,7 +472,7 @@ export default function MyListingsPage() {
                               listingTitle: item.title,
                             })
                           }
-                          disabled={isBusy}
+                          disabled={isDisabled}
                           leftIcon={<EyeOff className="w-3.5 h-3.5" />}
                         >
                           Ẩn tin
@@ -470,7 +488,7 @@ export default function MyListingsPage() {
                               listingTitle: item.title,
                             })
                           }
-                          disabled={isBusy}
+                          disabled={isDisabled}
                           leftIcon={<CheckCircle className="w-3.5 h-3.5" />}
                         >
                           Đã bán
@@ -479,7 +497,7 @@ export default function MyListingsPage() {
                           variant="ghost"
                           size="sm"
                           onClick={() => executeManageAction(item.id, "renew")}
-                          disabled={isBusy}
+                          disabled={isDisabled}
                           leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
                         >
                           Gia hạn
@@ -505,7 +523,7 @@ export default function MyListingsPage() {
                           variant="primary"
                           size="sm"
                           onClick={() => executeManageAction(item.id, "renew")}
-                          disabled={isBusy}
+                          disabled={isDisabled}
                           leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
                         >
                           Gia hạn thêm 7 ngày
@@ -515,7 +533,7 @@ export default function MyListingsPage() {
                           variant="primary"
                           size="sm"
                           onClick={() => executeManageAction(item.id, "show")}
-                          disabled={isBusy}
+                          disabled={isDisabled}
                           leftIcon={<Eye className="w-3.5 h-3.5" />}
                         >
                           Hiện lại tin
@@ -529,7 +547,7 @@ export default function MyListingsPage() {
                         variant="primary"
                         size="sm"
                         onClick={() => executeManageAction(item.id, "renew")}
-                        disabled={isBusy}
+                        disabled={isDisabled}
                         leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
                       >
                         Gia hạn thêm 7 ngày
@@ -565,23 +583,27 @@ export default function MyListingsPage() {
         )}
 
         {/* Hộp thoại xác nhận thao tác */}
-        {confirmDialog && (
-          <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
-            <div className="bg-surface border border-surface-border rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
-              <div className="flex items-center gap-3 text-amber-500">
-                <AlertTriangle className="w-6 h-6" />
-                <h3 className="text-lg font-bold text-text-main">
+        <Modal
+          isOpen={Boolean(confirmDialog)}
+          onClose={() => {
+            if (busyListingId === null) setConfirmDialog(null);
+          }}
+          title={
+            confirmDialog?.action === "mark_sold"
+              ? "Xác nhận đánh dấu Đã Bán?"
+              : "Xác nhận tạm ẩn tin đăng?"
+          }
+        >
+          {confirmDialog && (
+            <div className="space-y-4">
+              <div className="flex items-start gap-3 text-amber-500">
+                <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+                <p className="text-sm text-text-secondary leading-relaxed">
                   {confirmDialog.action === "mark_sold"
-                    ? "Xác nhận đánh dấu Đã Bán?"
-                    : "Xác nhận tạm ẩn tin đăng?"}
-                </h3>
+                    ? "Tin đăng sẽ biến mất khỏi chợ, trang chủ và tìm kiếm. Mọi yêu cầu giữ chỗ đang mở của bạn sẽ tự động được hủy. Hành động này không thể hoàn tác!"
+                    : "Món đồ sẽ không còn hiển thị công khai trên chợ cho sinh viên khác tìm thấy. Mọi yêu cầu giữ chỗ đang chờ sẽ bị hủy."}
+                </p>
               </div>
-
-              <p className="text-sm text-text-secondary leading-relaxed">
-                {confirmDialog.action === "mark_sold"
-                  ? "Tin đăng sẽ biến mất khỏi chợ, trang chủ và tìm kiếm. Mọi yêu cầu giữ chỗ đang mở của bạn sẽ tự động được hủy. Hành động này không thể hoàn tác!"
-                  : "Món đồ sẽ không còn hiển thị công khai trên chợ cho sinh viên khác tìm thấy. Mọi yêu cầu giữ chỗ đang chờ sẽ bị hủy."}
-              </p>
 
               <div className="p-3 bg-surface-muted rounded-xl text-xs font-semibold text-text-main truncate">
                 Món đồ: {confirmDialog.listingTitle}
@@ -601,13 +623,14 @@ export default function MyListingsPage() {
                     executeManageAction(confirmDialog.listingId, confirmDialog.action)
                   }
                   disabled={busyListingId !== null}
+                  isLoading={busyListingId !== null}
                 >
                   {confirmDialog.action === "mark_sold" ? "Xác nhận Đã Bán" : "Tạm Ẩn Tin"}
                 </Button>
               </div>
             </div>
-          </div>
-        )}
+          )}
+        </Modal>
       </div>
     </RequireAuth>
   );

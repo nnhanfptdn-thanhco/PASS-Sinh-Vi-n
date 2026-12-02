@@ -30,6 +30,11 @@ export const metadata: Metadata = {
   },
   description:
     "Nền tảng mua bán và pass đồ cũ dành riêng cho sinh viên Việt Nam: quạt, nồi cơm, bàn học, giáo trình, xe cộ. Người đăng tin là sinh viên đã xác thực.",
+  manifest: "/manifest.webmanifest",
+  icons: {
+    icon: [{ url: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
+    apple: [{ url: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
+  },
   appleWebApp: {
     capable: true,
     statusBarStyle: "default",

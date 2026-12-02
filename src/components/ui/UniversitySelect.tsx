@@ -105,9 +105,9 @@ export const UniversitySelect: React.FC<UniversitySelectProps> = ({
     return filteredSchools.slice(0, 35);
   }, [filteredSchools]);
 
-  // Click outside listener
+  // Click / touch outside listener (hỗ trợ cả iOS/iPadOS Safari)
   React.useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
+    const handleClickOutside = (event: PointerEvent) => {
       if (
         containerRef.current &&
         !containerRef.current.contains(event.target as Node)
@@ -117,10 +117,10 @@ export const UniversitySelect: React.FC<UniversitySelectProps> = ({
     };
 
     if (isOpen) {
-      document.addEventListener("mousedown", handleClickOutside);
+      document.addEventListener("pointerdown", handleClickOutside);
     }
     return () => {
-      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("pointerdown", handleClickOutside);
     };
   }, [isOpen]);
 
@@ -138,6 +138,19 @@ export const UniversitySelect: React.FC<UniversitySelectProps> = ({
       }
     }
   }, [highlightedIndex, isOpen]);
+
+  const handleToggle = () => {
+    if (disabled) return;
+    setIsOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setTimeout(() => {
+          inputRef.current?.focus();
+        }, 30);
+      }
+      return next;
+    });
+  };
 
   const handleOpen = () => {
     if (disabled) return;
@@ -210,11 +223,11 @@ export const UniversitySelect: React.FC<UniversitySelectProps> = ({
       <div
         role="button"
         tabIndex={disabled ? -1 : 0}
-        onClick={handleOpen}
+        onClick={handleToggle}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
-            handleOpen();
+            handleToggle();
           }
         }}
         className={cn(

@@ -3,12 +3,22 @@
 import * as React from "react";
 import Link from "next/link";
 import { authFetch, db } from "@/lib/firebase/client";
-import { collection, query, where, onSnapshot, getDocs, limit } from "firebase/firestore";
+import {
+  collection,
+  query,
+  where,
+  onSnapshot,
+  getDocs,
+  limit,
+  orderBy,
+  type Unsubscribe,
+} from "firebase/firestore";
 import { useAuth } from "@/lib/auth/AuthContext";
 import { RequireAuth } from "@/components/auth/RequireAuth";
 import { Button } from "@/components/ui/Button";
 import { Badge } from "@/components/ui/Badge";
 import { Modal } from "@/components/ui/Modal";
+import { extractApiError } from "@/lib/client/api-error";
 import { formatCurrencyVND } from "@/lib/utils";
 import {
   CheckCircle2,
@@ -21,6 +31,7 @@ import {
   Phone,
   ShieldCheck,
   Package,
+  RefreshCw,
 } from "lucide-react";
 
 interface ReservationItem {
@@ -66,6 +77,7 @@ export default function ReservationsPage() {
   const [rating, setRating] = React.useState(5);
   const [comment, setComment] = React.useState("");
   const [isSubmittingReview, setIsSubmittingReview] = React.useState(false);
+  const [reviewModalError, setReviewModalError] = React.useState<string | null>(null);
 
   // Địa chỉ chính xác đã mở khóa cho tin confirmed
   const [revealedContacts, setRevealedContacts] = React.useState<
@@ -80,6 +92,8 @@ export default function ReservationsPage() {
       }
     >
   >({});
+  const [contactErrors, setContactErrors] = React.useState<Record<string, string>>({});
+  const [contactLoadingIds, setContactLoadingIds] = React.useState<Record<string, boolean>>({});
   const attemptedContactIdsRef = React.useRef<Set<string>>(new Set());
 
   // Lắng nghe danh sách giữ chỗ thực tế từ Firestore
@@ -94,6 +108,16 @@ export default function ReservationsPage() {
     setIsLoading(true);
     let buyerList: ReservationItem[] = [];
     let sellerList: ReservationItem[] = [];
+    let buyerLoaded = false;
+    let sellerLoaded = false;
+    let buyerFallbackUnsub: Unsubscribe | null = null;
+    let sellerFallbackUnsub: Unsubscribe | null = null;
+
+    const checkDone = () => {
+      if (buyerLoaded && sellerLoaded) {
+        setIsLoading(false);
+      }
+    };
 
     const updateCombined = () => {
       const map = new Map<string, ReservationItem>();
@@ -115,19 +139,21 @@ export default function ReservationsPage() {
       });
 
       setReservations(merged);
-      setIsLoading(false);
+      checkDone();
     };
 
     // 1. Lắng nghe với tư cách người mua
     const buyerQuery = query(
       collection(db, "reservations"),
       where("buyerId", "==", user.uid),
+      orderBy("createdAt", "desc"),
       limit(50)
     );
 
     const unsubBuyer = onSnapshot(
       buyerQuery,
       (snap) => {
+        buyerLoaded = true;
         buyerList = snap.docs.map((docSnap) => ({
           id: docSnap.id,
           role: "buyer" as const,
@@ -136,8 +162,29 @@ export default function ReservationsPage() {
         updateCombined();
       },
       (err) => {
-        console.error("Lỗi khi tải giữ chỗ với tư cách người mua:", err);
-        setIsLoading(false);
+        console.warn("Lỗi tải giữ chỗ (người mua) có orderBy, dùng fallback:", err);
+        const fallbackBuyerQuery = query(
+          collection(db, "reservations"),
+          where("buyerId", "==", user.uid),
+          limit(50)
+        );
+        buyerFallbackUnsub = onSnapshot(
+          fallbackBuyerQuery,
+          (snap) => {
+            buyerLoaded = true;
+            buyerList = snap.docs.map((docSnap) => ({
+              id: docSnap.id,
+              role: "buyer" as const,
+              ...(docSnap.data() as Omit<ReservationItem, "id" | "role">),
+            }));
+            updateCombined();
+          },
+          (fErr) => {
+            console.error("Lỗi khi tải giữ chỗ với tư cách người mua:", fErr);
+            buyerLoaded = true;
+            checkDone();
+          }
+        );
       }
     );
 
@@ -145,12 +192,14 @@ export default function ReservationsPage() {
     const sellerQuery = query(
       collection(db, "reservations"),
       where("sellerId", "==", user.uid),
+      orderBy("createdAt", "desc"),
       limit(50)
     );
 
     const unsubSeller = onSnapshot(
       sellerQuery,
       (snap) => {
+        sellerLoaded = true;
         sellerList = snap.docs.map((docSnap) => ({
           id: docSnap.id,
           role: "seller" as const,
@@ -159,8 +208,29 @@ export default function ReservationsPage() {
         updateCombined();
       },
       (err) => {
-        console.error("Lỗi khi tải giữ chỗ với tư cách người bán:", err);
-        setIsLoading(false);
+        console.warn("Lỗi tải giữ chỗ (người bán) có orderBy, dùng fallback:", err);
+        const fallbackSellerQuery = query(
+          collection(db, "reservations"),
+          where("sellerId", "==", user.uid),
+          limit(50)
+        );
+        sellerFallbackUnsub = onSnapshot(
+          fallbackSellerQuery,
+          (snap) => {
+            sellerLoaded = true;
+            sellerList = snap.docs.map((docSnap) => ({
+              id: docSnap.id,
+              role: "seller" as const,
+              ...(docSnap.data() as Omit<ReservationItem, "id" | "role">),
+            }));
+            updateCombined();
+          },
+          (fErr) => {
+            console.error("Lỗi khi tải giữ chỗ với tư cách người bán:", fErr);
+            sellerLoaded = true;
+            checkDone();
+          }
+        );
       }
     );
 
@@ -185,20 +255,29 @@ export default function ReservationsPage() {
     return () => {
       unsubBuyer();
       unsubSeller();
+      buyerFallbackUnsub?.();
+      sellerFallbackUnsub?.();
     };
   }, [user?.uid]);
 
   // Lấy chi tiết liên hệ và địa chỉ chính xác khi có giao dịch confirmed
-  const fetchRevealedContact = async (listingId: string) => {
-    if (revealedContacts[listingId]) return;
+  const fetchRevealedContact = async (listingId: string, force = false) => {
+    if (!force && (revealedContacts[listingId] || contactLoadingIds[listingId])) return;
+    setContactLoadingIds((prev) => ({ ...prev, [listingId]: true }));
+    setContactErrors((prev) => {
+      if (!prev[listingId]) return prev;
+      const copy = { ...prev };
+      delete copy[listingId];
+      return copy;
+    });
     try {
       const res = await authFetch("/api/listings/contact", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ listingId }),
       });
-      const data = await res.json();
-      if (res.ok && data.contact) {
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.contact) {
         setRevealedContacts((prev) => ({
           ...prev,
           [listingId]: {
@@ -207,9 +286,23 @@ export default function ReservationsPage() {
             detailedSchedule: data.privateDetails?.detailedSchedule,
           },
         }));
+      } else {
+        setContactErrors((prev) => ({
+          ...prev,
+          [listingId]: extractApiError(data, "Không thể tải thông tin liên hệ.", res.status),
+        }));
       }
     } catch {
-      // Bỏ qua lỗi ngầm
+      setContactErrors((prev) => ({
+        ...prev,
+        [listingId]: "Lỗi kết nối khi tải thông tin liên hệ. Vui lòng thử lại.",
+      }));
+    } finally {
+      setContactLoadingIds((prev) => {
+        const copy = { ...prev };
+        delete copy[listingId];
+        return copy;
+      });
     }
   };
 
@@ -250,12 +343,12 @@ export default function ReservationsPage() {
         }),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
       if (!res.ok) {
-        throw new Error(data.error || "Thao tác thất bại. Vui lòng thử lại.");
+        throw new Error(extractApiError(data, "Thao tác thất bại. Vui lòng thử lại.", res.status));
       }
 
-      setSuccessMessage(data.message || "Cập nhật thành công!");
+      setSuccessMessage(data?.message || "Cập nhật thành công!");
       setTimeout(() => setSuccessMessage(null), 4000);
     } catch (err: unknown) {
       setErrorMessage(err instanceof Error ? err.message : "Đã xảy ra lỗi không xác định.");
@@ -268,7 +361,7 @@ export default function ReservationsPage() {
   const handleSubmitReview = async () => {
     if (!reviewModalItem) return;
     setIsSubmittingReview(true);
-    setErrorMessage(null);
+    setReviewModalError(null);
 
     try {
       const res = await authFetch("/api/reviews", {
@@ -281,17 +374,18 @@ export default function ReservationsPage() {
         }),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
       if (!res.ok) {
-        throw new Error(data.error || "Gửi đánh giá thất bại.");
+        throw new Error(extractApiError(data, "Gửi đánh giá thất bại.", res.status));
       }
 
       setReviewedIds((prev) => new Set(prev).add(reviewModalItem.id));
       setSuccessMessage("Cảm ơn bạn đã gửi đánh giá uy tín cho bạn sinh viên!");
       setReviewModalItem(null);
+      setReviewModalError(null);
       setComment("");
     } catch (err: unknown) {
-      setErrorMessage(err instanceof Error ? err.message : "Đã xảy ra lỗi khi gửi đánh giá.");
+      setReviewModalError(err instanceof Error ? err.message : "Đã xảy ra lỗi khi gửi đánh giá.");
     } finally {
       setIsSubmittingReview(false);
     }
@@ -546,33 +640,67 @@ export default function ReservationsPage() {
                   </div>
 
                   {/* THÔNG TIN BẢO MẬT ĐÃ MỞ KHÓA CHO NGƯỜI MUA Ở GIAO DỊCH CONFIRMED */}
-                  {item.role === "buyer" && item.status === "confirmed" && contactInfo && (
-                    <div className="p-4 bg-primary-light/40 border border-primary/20 rounded-xl space-y-2 text-xs">
-                      <div className="flex items-center gap-2 font-bold text-primary">
-                        <ShieldCheck className="w-4 h-4" />
-                        <span>Thông tin liên hệ & Địa chỉ chính xác đã được mở:</span>
+                  {item.role === "buyer" && item.status === "confirmed" && (
+                    contactInfo ? (
+                      <div className="p-4 bg-primary-light/40 border border-primary/20 rounded-xl space-y-2 text-xs">
+                        <div className="flex items-center gap-2 font-bold text-primary">
+                          <ShieldCheck className="w-4 h-4" />
+                          <span>Thông tin liên hệ & Địa chỉ chính xác đã được mở:</span>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-text-main">
+                          {contactInfo.realName && (
+                            <div className="font-medium sm:col-span-2">
+                              Người bán: <span className="font-semibold">{contactInfo.realName}</span>
+                            </div>
+                          )}
+                          {contactInfo.zaloPhone && (
+                            <div className="flex items-center gap-1.5 font-medium">
+                              <Phone className="w-3.5 h-3.5 text-primary" />
+                              <span>SĐT / Zalo: {contactInfo.zaloPhone}</span>
+                            </div>
+                          )}
+                          {contactInfo.altPhone && (
+                            <div className="flex items-center gap-1.5 font-medium">
+                              <Phone className="w-3.5 h-3.5 text-text-muted" />
+                              <span>SĐT dự phòng: {contactInfo.altPhone}</span>
+                            </div>
+                          )}
+                          {contactInfo.exactAddress && (
+                            <div className="flex items-center gap-1.5 font-medium sm:col-span-2">
+                              <MapPin className="w-3.5 h-3.5 text-amber-500" />
+                              <span>Địa chỉ nhận đồ: {contactInfo.exactAddress}</span>
+                            </div>
+                          )}
+                          {contactInfo.detailedSchedule && (
+                            <div className="flex items-center gap-1.5 text-text-secondary sm:col-span-2">
+                              <Clock className="w-3.5 h-3.5 text-text-muted" />
+                              <span>Lịch hẹn chi tiết: {contactInfo.detailedSchedule}</span>
+                            </div>
+                          )}
+                        </div>
                       </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-text-main">
-                        {contactInfo.zaloPhone && (
-                          <div className="flex items-center gap-1.5 font-medium">
-                            <Phone className="w-3.5 h-3.5 text-primary" />
-                            <span>SĐT / Zalo: {contactInfo.zaloPhone}</span>
-                          </div>
-                        )}
-                        {contactInfo.exactAddress && (
-                          <div className="flex items-center gap-1.5 font-medium sm:col-span-2">
-                            <MapPin className="w-3.5 h-3.5 text-amber-500" />
-                            <span>Địa chỉ nhận đồ: {contactInfo.exactAddress}</span>
-                          </div>
-                        )}
-                        {contactInfo.detailedSchedule && (
-                          <div className="flex items-center gap-1.5 text-text-secondary sm:col-span-2">
-                            <Clock className="w-3.5 h-3.5 text-text-muted" />
-                            <span>Lịch hẹn chi tiết: {contactInfo.detailedSchedule}</span>
-                          </div>
-                        )}
+                    ) : contactErrors[item.listingId] ? (
+                      <div className="p-3.5 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-300">
+                        <div className="flex items-center gap-2">
+                          <AlertTriangle className="w-4 h-4 shrink-0" />
+                          <span>{contactErrors[item.listingId]}</span>
+                        </div>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          isLoading={Boolean(contactLoadingIds[item.listingId])}
+                          disabled={Boolean(contactLoadingIds[item.listingId])}
+                          leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
+                          onClick={() => void fetchRevealedContact(item.listingId, true)}
+                        >
+                          Tải lại liên hệ
+                        </Button>
                       </div>
-                    </div>
+                    ) : contactLoadingIds[item.listingId] ? (
+                      <div className="p-3 bg-surface-muted rounded-xl text-xs text-text-muted">
+                        Đang mở khóa địa chỉ & SĐT người bán...
+                      </div>
+                    ) : null
                   )}
 
                   {/* CÁC NÚT HÀNH ĐỘNG THEO VAI TRÒ & TRẠNG THÁI */}
@@ -661,6 +789,7 @@ export default function ReservationsPage() {
                             size="sm"
                             onClick={() => {
                               setReviewModalItem(item);
+                              setReviewModalError(null);
                               setRating(5);
                               setComment("");
                             }}
@@ -682,10 +811,22 @@ export default function ReservationsPage() {
         {reviewModalItem && (
           <Modal
             isOpen={true}
-            onClose={() => setReviewModalItem(null)}
+            onClose={() => {
+              if (!isSubmittingReview) {
+                setReviewModalItem(null);
+                setReviewModalError(null);
+              }
+            }}
             title="Đánh Giá Giao Dịch Sinh Viên"
           >
             <div className="space-y-4">
+              {reviewModalError && (
+                <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 rounded-xl text-xs text-red-700 dark:text-red-300 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{reviewModalError}</span>
+                </div>
+              )}
+
               <p className="text-xs text-text-secondary">
                 Đánh giá uy tín cho món đồ:{" "}
                 <span className="font-semibold text-text-main">
@@ -699,6 +840,7 @@ export default function ReservationsPage() {
                   <button
                     key={star}
                     type="button"
+                    aria-label={`Đánh giá ${star} sao`}
                     onClick={() => setRating(star)}
                     className="p-1 hover:scale-110 transition-transform"
                   >
@@ -732,7 +874,10 @@ export default function ReservationsPage() {
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => setReviewModalItem(null)}
+                  onClick={() => {
+                    setReviewModalItem(null);
+                    setReviewModalError(null);
+                  }}
                   disabled={isSubmittingReview}
                 >
                   Bỏ qua

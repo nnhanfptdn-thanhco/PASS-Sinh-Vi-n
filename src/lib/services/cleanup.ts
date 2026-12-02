@@ -1,7 +1,11 @@
 import crypto from "crypto";
 import { adminDb, FieldValue } from "@/lib/firebase/admin";
 import { todayVN, isPastDeadline } from "@/lib/utils/date";
-import { purgeUserData } from "@/lib/services/account-purge";
+import {
+  hasBlockingConfirmedTransactions,
+  purgeUserData,
+  unlockFrozenAccountOnAbortedDelete,
+} from "@/lib/services/account-purge";
 import { setVerifiedClaim, clearAdminClaim } from "@/lib/server/claims";
 import {
   deleteStorageObject,
@@ -82,7 +86,7 @@ async function expireReservationTx(
             .where("listingId", "==", listingId)
             .where("status", "==", "waitlisted")
             .orderBy("createdAt", "asc")
-            .limit(1)
+            .limit(50)
         ),
         listingId ? tx.get(listingResStatRef) : Promise.resolve(null),
         buyerId ? tx.get(buyerResStatRef) : Promise.resolve(null),
@@ -249,17 +253,27 @@ async function expireReservationTx(
         next.id
       );
     } else if (!waitSnap.empty && listingPassExpired) {
-      const next = waitSnap.docs[0];
-      const nextBuyerId = nextWaitBuyerId;
-      tx.update(next.ref, {
-        status: "cancelled",
-        cancelledBy: "system",
-        cancelReason: "Tin đăng đã quá hạn pass đồ",
-        cancelledAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-      if (listingId && nextBuyerId) {
-        tx.delete(activeReservationLockRef(listingId, nextBuyerId));
+      for (const wDoc of waitSnap.docs) {
+        const wBuyerId = String(wDoc.data()?.buyerId || "");
+        tx.update(wDoc.ref, {
+          status: "cancelled",
+          cancelledBy: "system",
+          cancelReason: "Tin đăng đã quá hạn pass đồ",
+          cancelledAt: FieldValue.serverTimestamp(),
+          expiresAt: FieldValue.delete(),
+          holdExpiresAt: FieldValue.delete(),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        if (listingId && wBuyerId) {
+          tx.delete(activeReservationLockRef(listingId, wBuyerId));
+          notif(
+            wBuyerId,
+            "reservation_cancelled",
+            "Yêu cầu giữ chỗ đã bị hủy",
+            `Món đồ "${res.listingTitle}" đã quá hạn pass đồ nên yêu cầu chờ của bạn đã được hủy tự động.`,
+            wDoc.id
+          );
+        }
       }
     }
 
@@ -383,13 +397,33 @@ export async function runScheduledCleanup(now: Date = new Date()): Promise<Clean
       }
     }
 
-    // Tối đa 4 writes/doc -> BATCH_SIZE = 100 => <= 400 <= 500
-    const BATCH_SIZE = 100;
-    for (let i = 0; i < docs.length; i += BATCH_SIZE) {
-      const chunk = docs.slice(i, i + BATCH_SIZE);
-      const batch = adminDb.batch();
+    // Bỏ qua các tin đang xử lý operationStatus (tránh đua với listingOperationJobs)
+    const eligibleDocs = docs.filter((d) => !d.data()?.operationStatus);
 
-      for (const doc of chunk) {
+    // Tối đa 4 writes/doc -> BATCH_SIZE = 80 => <= 320 <= 500
+    const BATCH_SIZE = 80;
+    for (let i = 0; i < eligibleDocs.length; i += BATCH_SIZE) {
+      const chunk = eligibleDocs.slice(i, i + BATCH_SIZE);
+      const batch = adminDb.batch();
+      const sellerActiveDec = new Map<string, number>();
+
+      // Đọc kiểm tra quyền sở hữu sellerTitleLock trước khi xóa (tránh xóa nhầm lock của tin khác)
+      const lockChecks = await Promise.all(
+        chunk.map(async (doc) => {
+          const lData = doc.data();
+          const sellerId = lData.sellerId as string | undefined;
+          const titleStr = String(
+            lData.titleNormalized || (lData.title ? normalizeVi(String(lData.title)) : "")
+          );
+          if (!sellerId || !titleStr) return null;
+          const lockRef = sellerTitleLockRef(sellerId, titleStr);
+          const lockSnap = await lockRef.get().catch(() => null);
+          return lockSnap?.exists && lockSnap.data()?.listingId === doc.id ? lockRef : null;
+        })
+      );
+
+      for (let idx = 0; idx < chunk.length; idx++) {
+        const doc = chunk[idx];
         const lData = doc.data();
         batch.update(doc.ref, {
           status: "expired",
@@ -399,17 +433,10 @@ export async function runScheduledCleanup(now: Date = new Date()): Promise<Clean
 
         const sellerId = lData.sellerId as string | undefined;
         if (sellerId) {
-          batch.set(
-            sellerListingStatsRef(sellerId),
-            {
-              activeCount: FieldValue.increment(-1),
-              updatedAt: FieldValue.serverTimestamp(),
-            },
-            { merge: true }
-          );
-          const titleStr = String(lData.titleNormalized || (lData.title ? normalizeVi(String(lData.title)) : ""));
-          if (titleStr) {
-            batch.delete(sellerTitleLockRef(sellerId, titleStr));
+          sellerActiveDec.set(sellerId, (sellerActiveDec.get(sellerId) || 0) + 1);
+          const ownedLockRef = lockChecks[idx];
+          if (ownedLockRef) {
+            batch.delete(ownedLockRef);
           }
           const notifRef = adminDb.collection("notifications").doc();
           batch.set(notifRef, {
@@ -425,7 +452,104 @@ export async function runScheduledCleanup(now: Date = new Date()): Promise<Clean
         expiredListingsCount++;
       }
 
+      // Trừ activeCount có chặn âm (clamp >= 0) theo từng người bán
+      const sellerEntries = Array.from(sellerActiveDec.entries());
+      const sellerStatSnaps = await Promise.all(
+        sellerEntries.map(([sUid]) => sellerListingStatsRef(sUid).get().catch(() => null))
+      );
+      sellerEntries.forEach(([sUid, dec], sIdx) => {
+        const curActive = sellerStatSnaps[sIdx]?.exists
+          ? Math.max(0, Number(sellerStatSnaps[sIdx]!.data()?.activeCount ?? 0))
+          : 0;
+        batch.set(
+          sellerListingStatsRef(sUid),
+          {
+            activeCount: Math.max(0, curActive - dec),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      });
+
       await batch.commit();
+
+      // Hủy toàn bộ yêu cầu pending & waitlisted còn mở trên các tin vừa hết hạn để giải phóng activeReservationLocks
+      for (const doc of chunk) {
+        const lData = doc.data();
+        try {
+          const openResSnap = await adminDb
+            .collection("reservations")
+            .where("listingId", "==", doc.id)
+            .where("status", "in", ["pending", "waitlisted"])
+            .limit(80)
+            .get();
+          if (openResSnap.empty) continue;
+
+          const resBatch = adminDb.batch();
+          let pendingDec = 0;
+          const buyerDec = new Map<string, number>();
+
+          for (const rDoc of openResSnap.docs) {
+            const r = rDoc.data();
+            const bUid = String(r.buyerId || "");
+            resBatch.update(rDoc.ref, {
+              status: "cancelled",
+              cancelledBy: "system",
+              cancelReason: "Tin đăng đã quá hạn pass đồ",
+              cancelledAt: FieldValue.serverTimestamp(),
+              expiresAt: FieldValue.delete(),
+              holdExpiresAt: FieldValue.delete(),
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+            if (bUid) {
+              resBatch.delete(activeReservationLockRef(doc.id, bUid));
+              if (r.status === "pending") {
+                pendingDec++;
+                buyerDec.set(bUid, (buyerDec.get(bUid) || 0) + 1);
+              }
+              resBatch.set(adminDb.collection("notifications").doc(`exp_${doc.id}_res_${rDoc.id}`), {
+                userId: bUid,
+                type: "reservation_cancelled",
+                title: "Yêu cầu giữ chỗ đã bị hủy",
+                body: `Món đồ "${lData.title}" đã quá hạn pass đồ nên yêu cầu giữ chỗ của bạn đã được hủy tự động.`,
+                targetId: rDoc.id,
+                read: false,
+                createdAt: FieldValue.serverTimestamp(),
+              });
+            }
+          }
+
+          if (pendingDec > 0) {
+            const lStatSnap = await listingReservationStatsRef(doc.id).get().catch(() => null);
+            const curLP = lStatSnap?.exists ? Math.max(0, Number(lStatSnap.data()?.pendingCount ?? 0)) : 0;
+            resBatch.set(
+              listingReservationStatsRef(doc.id),
+              { pendingCount: Math.max(0, curLP - pendingDec), updatedAt: FieldValue.serverTimestamp() },
+              { merge: true }
+            );
+          }
+          const bEntries = Array.from(buyerDec.entries());
+          if (bEntries.length > 0) {
+            const bSnaps = await Promise.all(
+              bEntries.map(([bUid]) => userReservationStatsRef(bUid).get().catch(() => null))
+            );
+            bEntries.forEach(([bUid, dec], bIdx) => {
+              const curBP = bSnaps[bIdx]?.exists
+                ? Math.max(0, Number(bSnaps[bIdx]!.data()?.pendingCount ?? 0))
+                : 0;
+              resBatch.set(
+                userReservationStatsRef(bUid),
+                { pendingCount: Math.max(0, curBP - dec), updatedAt: FieldValue.serverTimestamp() },
+                { merge: true }
+              );
+            });
+          }
+
+          await resBatch.commit();
+        } catch (resErr) {
+          recordError(errors, "expire_listing_open_reservations", resErr);
+        }
+      }
     }
   } catch (err) {
     recordError(errors, "expire_listings", err);
@@ -562,6 +686,14 @@ export async function runScheduledCleanup(now: Date = new Date()): Promise<Clean
       const nextAttempts = currentAttempts + 1;
 
       try {
+        // Nếu bản ghi kẹt ở trạng thái `freezing` (>2 phút) thì kiểm tra lại giao dịch 72h trước khi xóa
+        if (data.status === "freezing") {
+          const hasBlocking = await hasBlockingConfirmedTransactions(uid);
+          if (hasBlocking) {
+            await unlockFrozenAccountOnAbortedDelete(uid);
+            continue;
+          }
+        }
         await purgeUserData(uid, hash);
         purgedPendingAccountsCount++;
       } catch (pErr) {
@@ -776,9 +908,15 @@ export async function runScheduledCleanup(now: Date = new Date()): Promise<Clean
         const photoUrl = uDoc.exists ? String(uDoc.data()?.photoURL || "") : "";
         if (
           photoUrl &&
-          allowedPaths.some(
-            (p) => photoUrl.includes(encodeURIComponent(p)) || photoUrl.includes(p)
-          )
+          allowedPaths.some((p) => {
+            const stem = p.replace(/\.(webp|jpg|jpeg)$/i, "");
+            return (
+              photoUrl.includes(encodeURIComponent(p)) ||
+              photoUrl.includes(p) ||
+              photoUrl.includes(encodeURIComponent(stem)) ||
+              photoUrl.includes(stem)
+            );
+          })
         ) {
           referenced = true;
         }
@@ -855,9 +993,16 @@ export async function runScheduledCleanup(now: Date = new Date()): Promise<Clean
           await deleteStorageObject(file.path).catch(() => undefined);
           orphanChatFilesDeleted++;
         } else {
+          // Kiểm tra cả đường dẫn chính xác lẫn đuôi thay thế (.webp <-> .jpg) để tránh xóa nhầm ảnh chat đang dùng
+          const altPath = file.path.endsWith(".webp")
+            ? file.path.replace(/\.webp$/i, ".jpg")
+            : file.path.endsWith(".jpg")
+            ? file.path.replace(/\.jpg$/i, ".webp")
+            : file.path;
+          const candidatePaths = altPath !== file.path ? [file.path, altPath] : [file.path];
           const msgMatch = await convSnap.ref
             .collection("messages")
-            .where("attachmentPath", "==", file.path)
+            .where("attachmentPath", "in", candidatePaths)
             .limit(1)
             .get();
           if (msgMatch.empty) {
@@ -914,20 +1059,23 @@ export async function runScheduledCleanup(now: Date = new Date()): Promise<Clean
   }
 
   // --- 12. DỌN BẢN GHI HẾT HẠN TTL MIỄN PHÍ TRÊN GÓI SPARK (KHÔNG CẦN BLAZE) ---
+  // Lặp tối đa 10 lô x 200 = 2.000 doc/collection mỗi lượt cron để không tích tụ rateLimits trên gói miễn phí
   for (const ttlCol of ["rateLimits", "idempotency", "userUploadQuotas", "userAiQuotas"] as const) {
     try {
-      const snap = await adminDb
-        .collection(ttlCol)
-        .where("expiresAt", "<=", now)
-        .limit(200)
-        .get();
-      if (!snap.empty) {
+      for (let round = 0; round < 10; round++) {
+        const snap = await adminDb
+          .collection(ttlCol)
+          .where("expiresAt", "<=", now)
+          .limit(200)
+          .get();
+        if (snap.empty) break;
         const batch = adminDb.batch();
         for (const d of snap.docs) {
           batch.delete(d.ref);
           ttlDocsPurged++;
         }
         await batch.commit();
+        if (snap.docs.length < 200) break;
       }
     } catch (err) {
       const errStr = String(err);

@@ -26,6 +26,8 @@ import {
 import { formatCurrencyVND } from "@/lib/utils";
 import { copyCurrentUrlToClipboard } from "@/lib/utils/webview";
 import { authFetch } from "@/lib/firebase/client";
+import { extractApiError } from "@/lib/client/api-error";
+import { PREFERRED_SCHEDULE_MAX_LENGTH } from "@/lib/constants/listing";
 import type { PublicListingDTO, PublicSellerProfile } from "@/lib/services/listings";
 import { formatDeadlineVN } from "@/lib/utils/date";
 
@@ -50,6 +52,7 @@ export function ListingDetailClient({
 
   const [activeImageIndex, setActiveImageIndex] = React.useState(0);
   const [isFavorited, setIsFavorited] = React.useState(false);
+  const favInFlightRef = React.useRef(false);
   const [copiedLink, setCopiedLink] = React.useState(false);
 
   // Xem liên hệ state (gộp cả contact lẫn privateDetails.exactAddress & detailedSchedule)
@@ -144,7 +147,7 @@ export function ListingDetailClient({
       });
       const json = await res.json().catch(() => null);
       if (!res.ok || !json?.conversationId) {
-        throw new Error(json?.error || "Không thể mở cuộc trò chuyện.");
+        throw new Error(extractApiError(json, "Không thể mở cuộc trò chuyện.", res.status));
       }
       router.push(`/messages?conversationId=${encodeURIComponent(json.conversationId)}`);
     } catch (err: unknown) {
@@ -173,16 +176,16 @@ export function ListingDetailClient({
         body: JSON.stringify({ listingId: listing.id }),
       });
 
-      const data = await res.json().catch(() => ({}));
+      const data = await res.json().catch(() => null);
       if (!res.ok) {
-        setContactError(data.error?.message || data.error || "Không thể lấy số liên hệ");
+        setContactError(extractApiError(data, "Không thể lấy số liên hệ", res.status));
         return;
       }
       setSellerContact({
-        zaloPhone: data.contact?.zaloPhone ?? null,
-        altPhone: data.contact?.altPhone ?? null,
-        exactAddress: data.privateDetails?.exactAddress ?? data.contact?.exactAddress ?? null,
-        detailedSchedule: data.privateDetails?.detailedSchedule ?? null,
+        zaloPhone: data?.contact?.zaloPhone ?? null,
+        altPhone: data?.contact?.altPhone ?? null,
+        exactAddress: data?.privateDetails?.exactAddress ?? data?.contact?.exactAddress ?? null,
+        detailedSchedule: data?.privateDetails?.detailedSchedule ?? null,
       });
     } catch {
       setContactError("Lỗi kết nối máy chủ");
@@ -196,12 +199,15 @@ export function ListingDetailClient({
       try {
         await navigator.share({
           title: listing.title,
-          text: `Pass đồ sinh viên: ${listing.title} - ${listing.price.toLocaleString("vi-VN")} đ`,
+          text: `Pass đồ sinh viên: ${listing.title} - ${formatCurrencyVND(listing.price)}`,
           url: window.location.href,
         });
         return;
-      } catch {
-        // Fallback sang copy link
+      } catch (err: unknown) {
+        // Người dùng bấm Hủy trên Share Sheet iOS/iPadOS -> không tự động ghi đè clipboard
+        if ((err as { name?: string })?.name === "AbortError") {
+          return;
+        }
       }
     }
     const ok = await copyCurrentUrlToClipboard();
@@ -216,6 +222,8 @@ export function ListingDetailClient({
       router.push(`/auth/login?next=/listings/${listing.id}`);
       return;
     }
+    if (favInFlightRef.current) return;
+    favInFlightRef.current = true;
     const nextVal = !isFavorited;
     setIsFavorited(nextVal);
     try {
@@ -227,6 +235,8 @@ export function ListingDetailClient({
       if (!res.ok) setIsFavorited(!nextVal);
     } catch {
       setIsFavorited(!nextVal);
+    } finally {
+      favInFlightRef.current = false;
     }
   };
 
@@ -248,12 +258,12 @@ export function ListingDetailClient({
           details: reportDetails.trim() || undefined,
         }),
       });
-      const json = await res.json().catch(() => ({}));
+      const json = await res.json().catch(() => null);
       if (!res.ok) {
-        setReportError(json.error || "Không thể gửi báo cáo lúc này.");
+        setReportError(extractApiError(json, "Không thể gửi báo cáo lúc này.", res.status));
         return;
       }
-      setReportFeedback(json.message || "Đã ghi nhận báo cáo của bạn.");
+      setReportFeedback(json?.message || "Đã ghi nhận báo cáo của bạn.");
       setReportDetails("");
     } catch {
       setReportError("Lỗi kết nối máy chủ khi gửi báo cáo.");
@@ -281,13 +291,13 @@ export function ListingDetailClient({
         body: JSON.stringify({
           listingId: listing.id,
           deliveryMethod: reserveMethod,
-          preferredSchedule: preferredTime,
+          preferredSchedule: preferredTime.trim().slice(0, PREFERRED_SCHEDULE_MAX_LENGTH),
         }),
       });
 
-      const data = await res.json().catch(() => ({}));
+      const data = await res.json().catch(() => null);
       if (!res.ok) {
-        setReserveError(data.error?.message || data.error || "Không thể gửi yêu cầu giữ chỗ.");
+        setReserveError(extractApiError(data, "Không thể gửi yêu cầu giữ chỗ.", res.status));
         return;
       }
       setReserveSuccess(true);
@@ -697,11 +707,11 @@ export function ListingDetailClient({
                 <span className="font-bold">Khuyết điểm đã biết: </span>
                 <span>{listing.defects}</span>
               </div>
-            ) : (
+            ) : listing.noDefects ? (
               <div className="p-2.5 bg-green-50/50 border border-green-200/60 rounded-xl text-xs text-green-900 dark:bg-green-950/30 dark:border-green-800 dark:text-green-200">
-                <span>Món đồ hoạt động tốt, không có khuyết điểm đáng kể.</span>
+                <span>Món đồ hoạt động tốt, người bán xác nhận không có khuyết điểm đáng kể.</span>
               </div>
-            )}
+            ) : null}
             <p className="text-xs sm:text-sm text-text-secondary leading-relaxed whitespace-pre-line">
               {listing.description}
             </p>
@@ -773,6 +783,7 @@ export function ListingDetailClient({
               </label>
               <input
                 type="text"
+                maxLength={PREFERRED_SCHEDULE_MAX_LENGTH}
                 value={preferredTime}
                 onChange={(e) => setPreferredTime(e.target.value)}
                 placeholder="Ví dụ: Chiều mai 17h, Sáng thứ 7..."

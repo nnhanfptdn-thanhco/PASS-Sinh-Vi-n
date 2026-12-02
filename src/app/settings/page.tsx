@@ -3,6 +3,12 @@
 import * as React from "react";
 import { useAuth } from "@/lib/auth/AuthContext";
 import { authFetch } from "@/lib/firebase/client";
+import { extractApiError } from "@/lib/client/api-error";
+import {
+  uploadMediaBlobWithTimeout,
+  type IssuedIntentFile,
+} from "@/lib/client/upload-media";
+import { compressListingImage } from "@/lib/image/compress";
 import { RequireAuth } from "@/components/auth/RequireAuth";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
@@ -15,16 +21,34 @@ import {
   AlertTriangle,
   Lock,
   Check,
+  Camera,
+  X,
+  RefreshCw,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 
 export default function SettingsPage() {
   const router = useRouter();
-  const { user, profile, logout, reauthenticateWithGoogle } = useAuth();
+  const {
+    user,
+    profile,
+    isVerificationLoaded,
+    logout,
+    reauthenticateWithGoogle,
+    errorMessage: authErrorMessage,
+    clearError: clearAuthError,
+  } = useAuth();
 
   const [displayName, setDisplayName] = React.useState(
     profile?.displayName || "Sinh viên"
   );
+  const [photoURL, setPhotoURL] = React.useState<string | null>(
+    profile?.photoURL ?? null
+  );
+  const [avatarImgError, setAvatarImgError] = React.useState(false);
+  const [isUploadingAvatar, setIsUploadingAvatar] = React.useState(false);
+  const avatarInputRef = React.useRef<HTMLInputElement>(null);
+
   const [zaloPhone] = React.useState("Được quản lý qua hồ sơ xác minh riêng tư");
   const [notifyApp, setNotifyApp] = React.useState(true);
   const [notifyEmail, setNotifyEmail] = React.useState(true);
@@ -33,14 +57,27 @@ export default function SettingsPage() {
   const [isExporting, setIsExporting] = React.useState(false);
   const [saveSuccess, setSaveSuccess] = React.useState<string | null>(null);
   const [saveError, setSaveError] = React.useState<string | null>(null);
+  const [needsReauthFor, setNeedsReauthFor] = React.useState<"export" | "delete" | null>(null);
+  const [isReauthing, setIsReauthing] = React.useState(false);
+
+  const canUploadAvatar = Boolean(
+    profile?.verified || profile?.verificationStatus === "approved" || profile?.isAdmin
+  );
 
   React.useEffect(() => {
     if (profile?.displayName) {
       setDisplayName(profile.displayName);
     }
-  }, [profile?.displayName]);
+    if (profile && profile.photoURL !== undefined) {
+      setPhotoURL(profile.photoURL ?? null);
+    }
+  }, [profile]);
 
-  // Tải cấu hình thông báo thực tế từ server
+  React.useEffect(() => {
+    setAvatarImgError(false);
+  }, [photoURL]);
+
+  // Tải cấu hình thông báo & ảnh đại diện thực tế từ server
   React.useEffect(() => {
     if (!user?.uid) return;
     let active = true;
@@ -50,6 +87,9 @@ export default function SettingsPage() {
         if (!active || !json) return;
         if (typeof json.displayName === "string" && json.displayName.trim()) {
           setDisplayName(json.displayName);
+        }
+        if (json.photoURL !== undefined) {
+          setPhotoURL(typeof json.photoURL === "string" ? json.photoURL : null);
         }
         if (typeof json.notifyApp === "boolean") setNotifyApp(json.notifyApp);
         if (typeof json.notifyEmail === "boolean") setNotifyEmail(json.notifyEmail);
@@ -64,10 +104,139 @@ export default function SettingsPage() {
   const [isDeleteModalOpen, setIsDeleteModalOpen] = React.useState(false);
   const [confirmText, setConfirmText] = React.useState("");
   const [isDeleting, setIsDeleting] = React.useState(false);
+  const [deleteModalError, setDeleteModalError] = React.useState<string | null>(null);
 
   const flashSuccess = (msg: string) => {
     setSaveSuccess(msg);
     setTimeout(() => setSaveSuccess((cur) => (cur === msg ? null : cur)), 3500);
+  };
+
+  const handleAvatarFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    setSaveError(null);
+    setSaveSuccess(null);
+    setIsUploadingAvatar(true);
+
+    let createdSessionId: string | null = null;
+    try {
+      const compressed = await compressListingImage(file);
+      if (compressed.blob.size > 2 * 1024 * 1024) {
+        setSaveError("Ảnh đại diện sau nén vượt quá giới hạn 2MB. Vui lòng chọn ảnh nhẹ hơn.");
+        return;
+      }
+
+      const intentRes = await authFetch("/api/uploads/intent", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: "avatar",
+          files: [
+            {
+              name: `avatar.${compressed.extension}`,
+              contentType: compressed.mimeType,
+              sizeBytes: compressed.blob.size,
+            },
+          ],
+        }),
+      });
+      const intentJson = await intentRes.json().catch(() => null);
+      if (!intentRes.ok || !Array.isArray(intentJson?.files) || !intentJson.files[0]) {
+        setSaveError(
+          extractApiError(intentJson, "Không thể tạo phiên tải ảnh đại diện.", intentRes.status)
+        );
+        return;
+      }
+
+      const sessionId = String(intentJson.sessionId || "");
+      const issuedFile = intentJson.files[0] as IssuedIntentFile;
+      createdSessionId = sessionId;
+
+      const uploaded = await uploadMediaBlobWithTimeout({
+        file: issuedFile,
+        blob: compressed.blob,
+        contentType: compressed.mimeType,
+        sessionId,
+        needPublicUrl: true,
+      });
+
+      if (!uploaded.publicUrl) {
+        throw new Error("Không nhận được đường dẫn ảnh đại diện từ máy chủ lưu trữ.");
+      }
+
+      const finalizeRes = await authFetch("/api/uploads/finalize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId,
+          paths: [issuedFile.path],
+        }),
+      });
+      const finalizeJson = await finalizeRes.json().catch(() => null);
+      if (!finalizeRes.ok) {
+        throw new Error(
+          extractApiError(finalizeJson, "Không thể xác nhận ảnh đại diện tải lên.", finalizeRes.status)
+        );
+      }
+
+      const profileRes = await authFetch("/api/account/profile", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          photoURL: uploaded.publicUrl,
+          avatarSessionId: sessionId,
+        }),
+      });
+      const profileJson = await profileRes.json().catch(() => null);
+      if (!profileRes.ok) {
+        throw new Error(
+          extractApiError(profileJson, "Không thể lưu ảnh đại diện mới.", profileRes.status)
+        );
+      }
+
+      createdSessionId = null; // Đã claimed thành công
+      setPhotoURL(uploaded.publicUrl);
+      flashSuccess("Đã cập nhật ảnh đại diện mới!");
+    } catch (err: unknown) {
+      if (createdSessionId) {
+        void authFetch("/api/uploads/cleanup", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId: createdSessionId }),
+        }).catch(() => undefined);
+      }
+      setSaveError(
+        err instanceof Error ? err.message : "Không thể tải ảnh đại diện lên lúc này."
+      );
+    } finally {
+      setIsUploadingAvatar(false);
+    }
+  };
+
+  const handleRemoveAvatar = async () => {
+    setSaveError(null);
+    setSaveSuccess(null);
+    setIsUploadingAvatar(true);
+    try {
+      const res = await authFetch("/api/account/profile", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ photoURL: null }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        setSaveError(extractApiError(json, "Không thể gỡ ảnh đại diện.", res.status));
+        return;
+      }
+      setPhotoURL(null);
+      flashSuccess("Đã gỡ ảnh đại diện.");
+    } catch {
+      setSaveError("Lỗi kết nối máy chủ khi gỡ ảnh đại diện.");
+    } finally {
+      setIsUploadingAvatar(false);
+    }
   };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
@@ -83,7 +252,7 @@ export default function SettingsPage() {
       });
       const json = await res.json().catch(() => null);
       if (!res.ok) {
-        setSaveError(json?.error || "Không thể lưu tên hiển thị mới.");
+        setSaveError(extractApiError(json, "Không thể lưu tên hiển thị mới.", res.status));
         return;
       }
       flashSuccess("Đã lưu tên hiển thị mới thành công!");
@@ -114,7 +283,9 @@ export default function SettingsPage() {
       if (!res.ok) {
         if (field === "notifyApp") setNotifyApp(prevValue);
         else setNotifyEmail(prevValue);
-        setSaveError(json?.error || "Không thể cập nhật cài đặt thông báo.");
+        setSaveError(
+          extractApiError(json, "Không thể cập nhật cài đặt thông báo.", res.status)
+        );
         return;
       }
       flashSuccess("Đã cập nhật cài đặt thông báo!");
@@ -127,26 +298,22 @@ export default function SettingsPage() {
     }
   };
 
-  const handleExportData = async (retried = false) => {
+  const handleExportData = async () => {
     setSaveError(null);
+    setNeedsReauthFor(null);
     setIsExporting(true);
     try {
       const res = await authFetch("/api/account/export");
       if (!res.ok) {
         const err = await res.json().catch(() => null);
-        if (res.status === 403 && err?.code === "REAUTH_REQUIRED" && !retried) {
-          const reauthed = await reauthenticateWithGoogle();
-          if (reauthed) {
-            setIsExporting(false);
-            await handleExportData(true);
-            return;
-          }
+        if (res.status === 403 && err?.code === "REAUTH_REQUIRED") {
+          setNeedsReauthFor("export");
           setSaveError(
-            "Phiên đăng nhập đã cũ hơn 10 phút. Vui lòng hoàn tất xác thực lại Google rồi bấm Tải Về lần nữa."
+            "Phiên đăng nhập đã cũ hơn 5 phút. Bấm nút 'Xác thực lại Google' bên dưới rồi tải về lại."
           );
           return;
         }
-        setSaveError(err?.error || "Không thể xuất dữ liệu cá nhân.");
+        setSaveError(extractApiError(err, "Không thể xuất dữ liệu cá nhân.", res.status));
         return;
       }
       const blob = await res.blob();
@@ -157,8 +324,8 @@ export default function SettingsPage() {
       document.body.appendChild(a);
       a.click();
       a.remove();
-      // Trì hoãn thu hồi ObjectURL để iOS/iPadOS Safari kịp mở trình tải xuống
-      setTimeout(() => window.URL.revokeObjectURL(url), 2500);
+      // Trì hoãn thu hồi ObjectURL đủ lâu cho iOS/iPadOS Safari kịp mở trình tải xuống
+      setTimeout(() => window.URL.revokeObjectURL(url), 60_000);
       flashSuccess("Đã tạo tệp xuất dữ liệu cá nhân (.JSON)!");
     } catch {
       setSaveError("Đã xảy ra lỗi khi xuất dữ liệu.");
@@ -167,13 +334,40 @@ export default function SettingsPage() {
     }
   };
 
-  const handleDeleteAccount = async (retried = false) => {
+  const handleManualReauth = () => {
+    const target = needsReauthFor;
+    setIsReauthing(true);
+    void reauthenticateWithGoogle()
+      .then((reauthed) => {
+        if (!reauthed) {
+          const msg =
+            "Xác thực lại Google chưa hoàn tất. Vui lòng thử lại hoặc cho phép cửa sổ bật lên.";
+          if (target === "delete") setDeleteModalError(msg);
+          else setSaveError(msg);
+          return;
+        }
+        setNeedsReauthFor(null);
+        setSaveError(null);
+        setDeleteModalError(null);
+        if (target === "export") {
+          void handleExportData();
+        } else {
+          flashSuccess("Xác thực lại thành công! Bạn có thể thực hiện tiếp thao tác.");
+        }
+      })
+      .finally(() => {
+        setIsReauthing(false);
+      });
+  };
+
+  const handleDeleteAccount = async () => {
     if (confirmText !== "XÓA TÀI KHOẢN") {
-      alert("Vui lòng gõ chính xác cụm từ 'XÓA TÀI KHOẢN' để xác nhận.");
+      setDeleteModalError("Vui lòng gõ chính xác cụm từ 'XÓA TÀI KHOẢN' để xác nhận.");
       return;
     }
 
-    setSaveError(null);
+    setDeleteModalError(null);
+    setNeedsReauthFor(null);
     setIsDeleting(true);
     try {
       const res = await authFetch("/api/account/delete", {
@@ -183,20 +377,16 @@ export default function SettingsPage() {
 
       const data = await res.json().catch(() => null);
       if (!res.ok) {
-        if (res.status === 403 && data?.code === "REAUTH_REQUIRED" && !retried) {
-          const reauthed = await reauthenticateWithGoogle();
-          if (reauthed) {
-            setIsDeleting(false);
-            await handleDeleteAccount(true);
-            return;
-          }
-          setSaveError(
-            "Vui lòng xác thực lại tài khoản Google để đảm bảo an toàn, sau đó xác nhận xóa lại."
+        if (res.status === 403 && data?.code === "REAUTH_REQUIRED") {
+          setNeedsReauthFor("delete");
+          setDeleteModalError(
+            "Phiên đăng nhập đã cũ hơn 5 phút. Bấm 'Xác thực lại Google' bên dưới rồi xác nhận xóa lại."
           );
-          setIsDeleteModalOpen(false);
           return;
         }
-        alert(data?.error || "Không thể xóa tài khoản");
+        setDeleteModalError(
+          extractApiError(data, "Không thể xóa tài khoản.", res.status)
+        );
         return;
       }
 
@@ -209,7 +399,7 @@ export default function SettingsPage() {
       await logout();
       router.push("/");
     } catch {
-      alert("Đã xảy ra lỗi kết nối");
+      setDeleteModalError("Đã xảy ra lỗi kết nối máy chủ. Vui lòng thử lại.");
     } finally {
       setIsDeleting(false);
     }
@@ -227,6 +417,22 @@ export default function SettingsPage() {
         </p>
       </div>
 
+      {authErrorMessage && (
+        <div className="p-3 bg-amber-50 border border-amber-200 text-xs text-amber-800 rounded-xl flex items-center justify-between gap-2 dark:bg-amber-950/40 dark:border-amber-800 dark:text-amber-200">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>{authErrorMessage}</span>
+          </div>
+          <button
+            type="button"
+            onClick={clearAuthError}
+            className="font-bold underline shrink-0"
+          >
+            Đóng
+          </button>
+        </div>
+      )}
+
       {saveSuccess && (
         <div className="p-3 bg-green-50 border border-green-200 text-xs text-green-800 rounded-xl flex items-center gap-2 dark:bg-green-950/40 dark:border-green-800 dark:text-green-200">
           <Check className="w-4 h-4 text-green-600 shrink-0" />
@@ -235,9 +441,26 @@ export default function SettingsPage() {
       )}
 
       {saveError && (
-        <div className="p-3 bg-red-50 border border-red-200 text-xs text-red-700 rounded-xl flex items-center gap-2 dark:bg-red-950/40 dark:border-red-800 dark:text-red-200">
-          <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
-          <span>{saveError}</span>
+        <div className="p-3 bg-red-50 border border-red-200 text-xs text-red-700 rounded-xl space-y-2 dark:bg-red-950/40 dark:border-red-800 dark:text-red-200">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+            <span>{saveError}</span>
+          </div>
+          {needsReauthFor === "export" && (
+            <div className="pl-6">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                isLoading={isReauthing}
+                disabled={isReauthing}
+                leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
+                onClick={handleManualReauth}
+              >
+                Xác thực lại Google
+              </Button>
+            </div>
+          )}
         </div>
       )}
 
@@ -248,11 +471,71 @@ export default function SettingsPage() {
           <h2 className="text-sm font-bold text-text-main">Hồ Sơ Hiển Thị</h2>
         </div>
 
+        {/* Ảnh đại diện */}
+        <div className="flex flex-wrap items-center gap-4 pb-2">
+          <div className="w-16 h-16 rounded-full overflow-hidden border border-surface-border bg-primary-light flex items-center justify-center shrink-0">
+            {photoURL && !avatarImgError ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={photoURL}
+                alt={displayName || "Ảnh đại diện"}
+                referrerPolicy="no-referrer"
+                onError={() => setAvatarImgError(true)}
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              <span className="text-xl font-bold text-primary">
+                {(displayName.trim()[0] || user?.email?.[0] || "S").toUpperCase()}
+              </span>
+            )}
+          </div>
+          <div className="space-y-1.5">
+            <input
+              ref={avatarInputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
+              onChange={(e) => void handleAvatarFileChange(e)}
+              className="hidden"
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                isLoading={isUploadingAvatar}
+                disabled={isUploadingAvatar || (isVerificationLoaded && !canUploadAvatar)}
+                leftIcon={<Camera className="w-3.5 h-3.5" />}
+                onClick={() => avatarInputRef.current?.click()}
+              >
+                Đổi ảnh đại diện
+              </Button>
+              {photoURL && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={isUploadingAvatar}
+                  leftIcon={<X className="w-3.5 h-3.5" />}
+                  onClick={() => void handleRemoveAvatar()}
+                >
+                  Gỡ ảnh
+                </Button>
+              )}
+            </div>
+            <p className="text-[11px] text-text-muted">
+              {isVerificationLoaded && !canUploadAvatar
+                ? "Cần duyệt thẻ sinh viên để tải lên ảnh đại diện tùy chỉnh."
+                : "Hỗ trợ JPG, PNG, WebP (tối đa 2MB sau nén)."}
+            </p>
+          </div>
+        </div>
+
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <Input
             label="Tên hiển thị công khai *"
             value={displayName}
             onChange={(e) => setDisplayName(e.target.value)}
+            maxLength={60}
             helperText="Tên này sẽ hiện trên tin đăng và trong chat (được lọc thông tin liên hệ)"
           />
           <Input
@@ -340,7 +623,7 @@ export default function SettingsPage() {
               isLoading={isExporting}
               disabled={isExporting}
               leftIcon={<Download className="w-3.5 h-3.5" />}
-              onClick={() => void handleExportData(false)}
+              onClick={() => void handleExportData()}
             >
               Tải Về
             </Button>
@@ -359,7 +642,12 @@ export default function SettingsPage() {
               variant="danger"
               size="sm"
               leftIcon={<Trash2 className="w-3.5 h-3.5" />}
-              onClick={() => setIsDeleteModalOpen(true)}
+              onClick={() => {
+                setDeleteModalError(null);
+                setNeedsReauthFor(null);
+                setConfirmText("");
+                setIsDeleteModalOpen(true);
+              }}
             >
               Xóa Tài Khoản
             </Button>
@@ -370,11 +658,39 @@ export default function SettingsPage() {
       {/* Modal xác nhận Xóa tài khoản */}
       <Modal
         isOpen={isDeleteModalOpen}
-        onClose={() => setIsDeleteModalOpen(false)}
+        onClose={() => {
+          if (!isDeleting) {
+            setIsDeleteModalOpen(false);
+            setDeleteModalError(null);
+            setNeedsReauthFor(null);
+          }
+        }}
         title="Xác nhận xóa tài khoản vĩnh viễn"
         description="Hành động này không thể khôi phục lại. Toàn bộ tin đăng và hình ảnh của bạn sẽ bị xóa sạch."
       >
         <div className="space-y-4 text-xs">
+          {deleteModalError && (
+            <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 dark:bg-red-950/40 dark:border-red-800 dark:text-red-200 space-y-2">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{deleteModalError}</span>
+              </div>
+              {needsReauthFor === "delete" && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  isLoading={isReauthing}
+                  disabled={isReauthing}
+                  leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
+                  onClick={handleManualReauth}
+                >
+                  Xác thực lại Google
+                </Button>
+              )}
+            </div>
+          )}
+
           <div className="p-3 bg-red-50 text-red-800 rounded-xl border border-red-200 dark:bg-red-950/40 dark:border-red-800 dark:text-red-200 space-y-1">
             <p className="font-bold flex items-center gap-1.5">
               <AlertTriangle className="w-4 h-4 text-red-600" />
@@ -402,7 +718,12 @@ export default function SettingsPage() {
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => setIsDeleteModalOpen(false)}
+              disabled={isDeleting}
+              onClick={() => {
+                setIsDeleteModalOpen(false);
+                setDeleteModalError(null);
+                setNeedsReauthFor(null);
+              }}
             >
               Hủy
             </Button>
@@ -411,7 +732,7 @@ export default function SettingsPage() {
               size="sm"
               disabled={confirmText !== "XÓA TÀI KHOẢN" || isDeleting}
               isLoading={isDeleting}
-              onClick={() => void handleDeleteAccount(false)}
+              onClick={() => void handleDeleteAccount()}
             >
               Xác Nhận Xóa Vĩnh Viễn
             </Button>

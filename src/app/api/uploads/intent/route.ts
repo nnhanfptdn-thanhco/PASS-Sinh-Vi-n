@@ -60,6 +60,8 @@ function toMs(value: unknown): number {
 }
 
 export const POST = withApi(async (req: NextRequest) => {
+  // Xác thực trước khi đọc/parse JSON để trả 401 đúng chuẩn cho request chưa đăng nhập
+  const baseAuth = await requireActiveUser(req);
   const body = await readJson(req, 32 * 1024);
   const data = uploadIntentSchema.parse(body);
   const kind: UploadKind = data.kind;
@@ -67,7 +69,7 @@ export const POST = withApi(async (req: NextRequest) => {
 
   const auth = policy.requiresVerified
     ? await requireApprovedStudent(req)
-    : await requireActiveUser(req);
+    : baseAuth;
 
   const uid = auth.uid;
 
@@ -164,7 +166,13 @@ export const POST = withApi(async (req: NextRequest) => {
         if (sData.ownerUid !== uid || sData.kind !== kind) {
           throw new ApiError(403, "SESSION_OWNERSHIP_MISMATCH", "Phiên tải ảnh không hợp lệ.");
         }
-        if (sData.claimed === true || sData.status === "claimed" || sData.status === "cleaned") {
+        if (
+          sData.claimed === true ||
+          sData.status === "claimed" ||
+          sData.status === "cleaned" ||
+          sData.status === "cleaning" ||
+          sData.status === "cleanup_pending"
+        ) {
           throw new ApiError(409, "SESSION_ALREADY_CLOSED", "Phiên tải ảnh đã hoàn tất hoặc đã đóng.");
         }
         const existingExpiryMs = toMs(sData.expiresAt);
@@ -238,9 +246,20 @@ export const POST = withApi(async (req: NextRequest) => {
         new Set([...existingAllowed, ...plan.issuedFiles.map((f) => f.path)])
       );
 
+      const newExpectedMap: Record<string, number> = {};
+      plan.issuedFiles.forEach((f, idx) => {
+        newExpectedMap[f.path] = Math.ceil(data.files[idx]?.sizeBytes || 0);
+      });
+
       if (isAppendingListingDraft) {
+        const curExpected =
+          existingSessionSnap.data()?.expectedFileBytes &&
+          typeof existingSessionSnap.data()?.expectedFileBytes === "object"
+            ? { ...(existingSessionSnap.data()?.expectedFileBytes as Record<string, number>) }
+            : {};
         tx.update(sessionRef, {
           allowedPaths: mergedAllowedPaths,
+          expectedFileBytes: { ...curExpected, ...newExpectedMap },
           totalBytesExpected: FieldValue.increment(addedBytes),
           fileCountExpected: FieldValue.increment(addedFiles),
           status: "pending",
@@ -255,6 +274,7 @@ export const POST = withApi(async (req: NextRequest) => {
           targetId: plan.targetId,
           prefix: plan.prefix,
           allowedPaths: mergedAllowedPaths,
+          expectedFileBytes: newExpectedMap,
           uploadedPaths: [],
           maxFileBytes: policy.maxFileBytes,
           totalBytesExpected: addedBytes,

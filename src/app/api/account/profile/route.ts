@@ -4,12 +4,25 @@ import { readJson, withApi, ApiError } from "@/lib/server/http";
 import { consumeRateLimit } from "@/lib/server/rate-limit";
 import { redactErrorMessage } from "@/lib/server/request-utils";
 import { adminDb, adminAuth, FieldValue } from "@/lib/firebase/admin";
-import { isAllowedCloudinaryPublicUrl } from "@/lib/server/storage-provider";
+import {
+  deleteStorageObject,
+  extractCloudinaryPublicObjectPath,
+  getStorageObjectMetadata,
+} from "@/lib/server/storage-provider";
 import { validateDisplayName } from "@/lib/utils/contact-filter";
 import { z } from "zod";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+
+function noStore(res: NextResponse): NextResponse {
+  res.headers.set("Cache-Control", "no-store, private");
+  return res;
+}
+
+function escapeRegex(input: string): string {
+  return input.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 const profileUpdateSchema = z
   .object({
@@ -51,24 +64,41 @@ function getAllowedStorageBuckets(): string[] {
   );
 }
 
-function isAllowedAvatarUrl(url: string, userId: string): boolean {
-  if (url.startsWith("https://lh3.googleusercontent.com/")) {
-    return true;
-  }
-  const avatarPathRe = new RegExp(`^public/avatars/${userId}/avatar\\.(webp|jpg)$`);
-  if (isAllowedCloudinaryPublicUrl(url, avatarPathRe)) {
-    return true;
-  }
-  const buckets = getAllowedStorageBuckets();
-  for (const bucket of buckets) {
-    for (const ext of ["webp", "jpg"]) {
-      const prefix = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/public%2Favatars%2F${userId}%2Favatar.${ext}`;
-      if (url === prefix || url.startsWith(`${prefix}?`)) {
-        return true;
-      }
+function extractOwnStorageAvatarPath(url: string, userId: string): string | null {
+  const escapedUid = escapeRegex(userId);
+  const avatarPathRe = new RegExp(
+    `^public/avatars/${escapedUid}/(avatar|[A-Za-z0-9_-]{8,64})\\.(webp|jpg)$`
+  );
+
+  const cloudPath = extractCloudinaryPublicObjectPath(url, avatarPathRe);
+  if (cloudPath) return cloudPath;
+
+  const buckets = new Set(getAllowedStorageBuckets());
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "https:" || u.hostname !== "firebasestorage.googleapis.com") {
+      return null;
     }
+    const m = /^\/v0\/b\/([^/]+)\/o\/(.+)$/.exec(u.pathname);
+    if (!m || (buckets.size > 0 && !buckets.has(m[1]))) return null;
+    const objectPath = decodeURIComponent(m[2]);
+    return avatarPathRe.test(objectPath) ? objectPath : null;
+  } catch {
+    return null;
   }
-  return false;
+}
+
+function isAllowedGooglePhotoUrl(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return (
+      u.protocol === "https:" &&
+      /^lh[3-6]\.googleusercontent\.com$/i.test(u.hostname) &&
+      u.port === ""
+    );
+  } catch {
+    return false;
+  }
 }
 
 export const GET = withApi(async (req: NextRequest) => {
@@ -83,12 +113,14 @@ export const GET = withApi(async (req: NextRequest) => {
   const userData = userSnap.exists ? userSnap.data() || {} : {};
   const privData = privateSnap.exists ? privateSnap.data() || {} : {};
 
-  return NextResponse.json({
-    displayName: (userData.displayName as string) || auth.name || "",
-    photoURL: (userData.photoURL as string | null) ?? null,
-    notifyApp: typeof privData.notifyApp === "boolean" ? privData.notifyApp : true,
-    notifyEmail: typeof privData.notifyEmail === "boolean" ? privData.notifyEmail : true,
-  });
+  return noStore(
+    NextResponse.json({
+      displayName: (userData.displayName as string) || auth.name || "",
+      photoURL: (userData.photoURL as string | null) ?? null,
+      notifyApp: typeof privData.notifyApp === "boolean" ? privData.notifyApp : true,
+      notifyEmail: typeof privData.notifyEmail === "boolean" ? privData.notifyEmail : true,
+    })
+  );
 });
 
 export const POST = withApi(async (req: NextRequest) => {
@@ -103,7 +135,7 @@ export const POST = withApi(async (req: NextRequest) => {
     customMessage: "Bạn thao tác quá thường xuyên. Vui lòng thử lại sau 1 phút.",
   });
 
-  const body = await readJson(req);
+  const body = await readJson(req, 16 * 1024);
   const data = profileUpdateSchema.parse(body);
 
   if (data.displayName !== undefined) {
@@ -113,18 +145,61 @@ export const POST = withApi(async (req: NextRequest) => {
     }
   }
 
-  let isStorageAvatar = false;
+  let storageAvatarPath: string | null = null;
   if (data.photoURL) {
-    if (!isAllowedAvatarUrl(data.photoURL, userId)) {
+    storageAvatarPath = extractOwnStorageAvatarPath(data.photoURL, userId);
+    if (!storageAvatarPath && !isAllowedGooglePhotoUrl(data.photoURL)) {
       throw new ApiError(
         400,
         "INVALID_PHOTO_URL",
-        "Ảnh đại diện chỉ chấp nhận từ Google hoặc tệp avatar hợp lệ trong bucket của hệ thống."
+        "Ảnh đại diện chỉ chấp nhận từ Google hoặc tệp avatar hợp lệ trong hệ thống."
       );
     }
-    isStorageAvatar =
-      data.photoURL.startsWith("https://firebasestorage.googleapis.com/") ||
-      data.photoURL.startsWith("https://res.cloudinary.com/");
+  }
+
+  // Xác minh tệp ảnh đại diện mới thực sự tồn tại & đã finalize trước khi lưu vào hồ sơ
+  let avatarSessionRef: FirebaseFirestore.DocumentReference | null = null;
+  if (storageAvatarPath) {
+    if (data.avatarSessionId) {
+      avatarSessionRef = adminDb.collection("uploadSessions").doc(data.avatarSessionId);
+      const sSnap = await avatarSessionRef.get();
+      const sData = sSnap.exists ? sSnap.data() || {} : null;
+      const uploadedPaths = Array.isArray(sData?.uploadedPaths)
+        ? (sData!.uploadedPaths as string[])
+        : [];
+      if (
+        !sData ||
+        sData.ownerUid !== userId ||
+        sData.kind !== "avatar" ||
+        (sData.status !== "finalized" && sData.status !== "claimed") ||
+        !uploadedPaths.includes(storageAvatarPath)
+      ) {
+        throw new ApiError(
+          400,
+          "AVATAR_UPLOAD_NOT_FINALIZED",
+          "Ảnh đại diện chưa hoàn tất xác minh tải lên. Vui lòng thử tải lại ảnh."
+        );
+      }
+    } else {
+      const meta = await getStorageObjectMetadata(storageAvatarPath).catch(() => null);
+      if (!meta || meta.sizeBytes <= 0) {
+        throw new ApiError(
+          400,
+          "AVATAR_NOT_FOUND",
+          "Không tìm thấy tệp ảnh đại diện trên hệ thống lưu trữ."
+        );
+      }
+    }
+  }
+
+  // Đọc photoURL cũ để dọn tệp avatar cũ (theo sessionId) nếu người dùng thay/xóa ảnh đại diện
+  let previousStorageAvatarPath: string | null = null;
+  if (data.photoURL !== undefined) {
+    const existingUserSnap = await adminDb.collection("users").doc(userId).get();
+    const prevPhoto = existingUserSnap.exists ? existingUserSnap.data()?.photoURL : null;
+    if (typeof prevPhoto === "string" && prevPhoto) {
+      previousStorageAvatarPath = extractOwnStorageAvatarPath(prevPhoto, userId);
+    }
   }
 
   const updates: Record<string, unknown> = {
@@ -161,20 +236,16 @@ export const POST = withApi(async (req: NextRequest) => {
   }
 
   // Đánh dấu claimed cho uploadSession avatar để cron Phase 9 không xóa nhầm ảnh đại diện đang dùng
-  if (isStorageAvatar) {
-    if (data.avatarSessionId) {
-      const sRef = adminDb.collection("uploadSessions").doc(data.avatarSessionId);
+  if (storageAvatarPath) {
+    if (avatarSessionRef) {
       writes.push(
-        sRef.get().then((snap) => {
-          if (snap.exists && snap.data()?.ownerUid === userId && snap.data()?.kind === "avatar") {
-            return sRef.update({
-              claimed: true,
-              status: "claimed",
-              updatedAt: FieldValue.serverTimestamp(),
-            });
-          }
-          return undefined;
-        }).catch(() => undefined)
+        avatarSessionRef
+          .update({
+            claimed: true,
+            status: "claimed",
+            updatedAt: FieldValue.serverTimestamp(),
+          })
+          .catch(() => undefined)
       );
     } else {
       writes.push(
@@ -189,11 +260,16 @@ export const POST = withApi(async (req: NextRequest) => {
             if (snap.empty) return;
             const batch = adminDb.batch();
             for (const doc of snap.docs) {
-              batch.update(doc.ref, {
-                claimed: true,
-                status: "claimed",
-                updatedAt: FieldValue.serverTimestamp(),
-              });
+              const allowed = Array.isArray(doc.data()?.allowedPaths)
+                ? (doc.data()!.allowedPaths as string[])
+                : [];
+              if (allowed.includes(storageAvatarPath!)) {
+                batch.update(doc.ref, {
+                  claimed: true,
+                  status: "claimed",
+                  updatedAt: FieldValue.serverTimestamp(),
+                });
+              }
             }
             await batch.commit();
           })
@@ -203,6 +279,14 @@ export const POST = withApi(async (req: NextRequest) => {
   }
 
   await Promise.all(writes);
+
+  // Best-effort xóa tệp ảnh đại diện cũ nếu khác tệp mới (tránh tích tụ rác Cloudinary/Storage)
+  if (
+    previousStorageAvatarPath &&
+    previousStorageAvatarPath !== storageAvatarPath
+  ) {
+    await deleteStorageObject(previousStorageAvatarPath).catch(() => undefined);
+  }
 
   let authSynced = true;
   if (Object.keys(authUpdates).length > 0) {
@@ -214,11 +298,14 @@ export const POST = withApi(async (req: NextRequest) => {
     }
   }
 
-  return NextResponse.json({
-    success: true,
-    authSynced,
-    message: authSynced
-      ? "Cập nhật hồ sơ thành công."
-      : "Đã cập nhật hồ sơ công khai, đồng bộ Firebase Auth sẽ thử lại sau.",
-  });
+  return noStore(
+    NextResponse.json({
+      success: true,
+      authSynced,
+      photoURL: data.photoURL !== undefined ? data.photoURL || null : undefined,
+      message: authSynced
+        ? "Cập nhật hồ sơ thành công."
+        : "Đã cập nhật hồ sơ công khai, đồng bộ Firebase Auth sẽ thử lại sau.",
+    })
+  );
 });

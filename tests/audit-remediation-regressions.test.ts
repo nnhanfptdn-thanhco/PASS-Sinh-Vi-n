@@ -51,7 +51,7 @@ describe("Audit Remediation Regressions (P0–P3 & iOS/iPadOS)", () => {
       );
       expect(rules).not.toContain("isAccountActive");
       expect(rules).toContain("sessionData.status in ['pending', 'finalized']");
-      expect(rules).toContain("avatar\\\\.(webp|jpg)");
+      expect(rules).toContain("(avatar|[A-Za-z0-9_-]{8,64})\\\\.(webp|jpg)");
     });
   });
 

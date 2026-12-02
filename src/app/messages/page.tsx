@@ -35,6 +35,7 @@ import { Button } from "@/components/ui/Button";
 import { Badge } from "@/components/ui/Badge";
 import { Modal } from "@/components/ui/Modal";
 import { db, authFetch } from "@/lib/firebase/client";
+import { extractApiError } from "@/lib/client/api-error";
 import { uploadMediaBlobWithTimeout, type IssuedIntentFile } from "@/lib/client/upload-media";
 import { compressListingImage } from "@/lib/image/compress";
 import { formatCurrencyVND, safeRandomId } from "@/lib/utils";
@@ -120,6 +121,9 @@ function MessagesContent() {
   const requestedSignedPaths = React.useRef<Set<string>>(new Set());
   const retriedSignedPaths = React.useRef<Set<string>>(new Set());
   const hydratedMissingPartnerRef = React.useRef<Set<string>>(new Set());
+  const partnerCacheRef = React.useRef<Map<string, ConversationDTO["partner"]>>(new Map());
+  const skipNextAutoScrollRef = React.useRef(false);
+  const [reconnectEpoch, setReconnectEpoch] = React.useState(0);
   const requestedConvIdRef = React.useRef<string | null>(requestedConvId);
   const selectedIdRef = React.useRef<string | null>(selectedId);
 
@@ -129,6 +133,7 @@ function MessagesContent() {
 
   React.useEffect(() => {
     selectedIdRef.current = selectedId;
+    retriedSignedPaths.current.clear();
   }, [selectedId]);
 
   // Modal Report / Block
@@ -161,12 +166,15 @@ function MessagesContent() {
     setLoadingInbox(true);
     setInboxError(null);
     try {
-      const res = await authFetch("/api/conversations?limit=30");
+      const res = await authFetch("/api/conversations?limit=50");
       const json = await res.json().catch(() => null);
       if (!res.ok) {
-        throw new Error(json?.error || "Không thể tải danh sách hội thoại.");
+        throw new Error(extractApiError(json, "Không thể tải danh sách hội thoại.", res.status));
       }
       const list = (json?.items || []) as ConversationDTO[];
+      for (const c of list) {
+        if (c.partner) partnerCacheRef.current.set(c.id, c.partner);
+      }
       setConversations(list);
       const reqId = requestedConvIdRef.current;
       setSelectedId((prev) => {
@@ -205,7 +213,17 @@ function MessagesContent() {
       qInbox,
       (snap) => {
         setStreamDisconnected(false);
+        // Xác định hội thoại thiếu partner NGOÀI state updater (React 18 batching chạy updater trễ)
         let needsHydrate = false;
+        for (const d of snap.docs) {
+          if (
+            !partnerCacheRef.current.get(d.id) &&
+            !hydratedMissingPartnerRef.current.has(d.id)
+          ) {
+            hydratedMissingPartnerRef.current.add(d.id);
+            needsHydrate = true;
+          }
+        }
         setConversations((prev) => {
           const prevMap = new Map(prev.map((c) => [c.id, c]));
           const nextList: ConversationDTO[] = snap.docs.map((d) => {
@@ -214,11 +232,7 @@ function MessagesContent() {
             const unreadMap = (raw.unreadCountByUser || {}) as Record<string, unknown>;
             const unreadCount = Number(unreadMap[uid] ?? 0);
             const blockedBy = (raw.blockedBy || {}) as Record<string, boolean>;
-            const partner = existing?.partner || null;
-            if (partner === null && !hydratedMissingPartnerRef.current.has(d.id)) {
-              hydratedMissingPartnerRef.current.add(d.id);
-              needsHydrate = true;
-            }
+            const partner = existing?.partner || partnerCacheRef.current.get(d.id) || null;
             return {
               id: d.id,
               participantIds: Array.isArray(raw.participantIds) ? (raw.participantIds as string[]) : [],
@@ -260,7 +274,7 @@ function MessagesContent() {
     );
 
     return () => unsub();
-  }, [uid, fetchInbox]);
+  }, [uid, fetchInbox, reconnectEpoch]);
 
   // 2. Đăng ký tin nhắn realtime cho hội thoại đang chọn + tải trang đầu từ API (có signed URL)
   React.useEffect(() => {
@@ -287,7 +301,12 @@ function MessagesContent() {
       try {
         const res = await authFetch(`/api/conversations/${encodeURIComponent(selectedId)}/messages?limit=30`);
         const json = await res.json().catch(() => null);
-        if (!cancelled && res.ok) {
+        if (cancelled) return;
+        if (!res.ok) {
+          setChatActionError(extractApiError(json, "Không thể tải tin nhắn của hội thoại.", res.status));
+          return;
+        }
+        {
           const initialItems = (json?.items || []) as UIMessage[];
           setLiveMessages((prev) => mergeOrderedMessages(prev, initialItems));
           setOlderCursor(json?.pagination?.nextCursor || null);
@@ -301,6 +320,10 @@ function MessagesContent() {
           if (Object.keys(initialSigned).length > 0) {
             setSignedUrlMap((prev) => ({ ...prev, ...initialSigned }));
           }
+        }
+      } catch {
+        if (!cancelled) {
+          setChatActionError("Lỗi kết nối khi tải tin nhắn. Vui lòng thử lại.");
         }
       } finally {
         if (!cancelled) setLoadingMessages(false);
@@ -357,7 +380,7 @@ function MessagesContent() {
       cancelled = true;
       unsub();
     };
-  }, [uid, selectedId]);
+  }, [uid, selectedId, reconnectEpoch]);
 
   const requestSignedAttachmentUrl = React.useCallback(
     (convId: string, attachmentPath: string, forceRefresh = false) => {
@@ -432,39 +455,55 @@ function MessagesContent() {
     return combined;
   }, [olderMessages, liveMessages, pendingMessages]);
 
-  // Tự cuộn xuống cuối khi vừa đổi phòng hoặc gửi tin mới
+  // Tự cuộn xuống cuối khi vừa đổi phòng hoặc gửi tin mới (bỏ qua khi vừa tải tin cũ hơn)
   const prevCountRef = React.useRef(0);
   React.useEffect(() => {
+    if (skipNextAutoScrollRef.current) {
+      skipNextAutoScrollRef.current = false;
+      prevCountRef.current = mergedMessages.length;
+      return;
+    }
     if (mergedMessages.length > prevCountRef.current && !loadingOlder) {
       messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }
     prevCountRef.current = mergedMessages.length;
   }, [mergedMessages.length, loadingOlder]);
 
-  // Tải tin cũ hơn giữ nguyên vị trí cuộn
+  // Tải tin cũ hơn giữ nguyên vị trí cuộn (chống trộn tin khi đổi phòng giữa chừng)
   const handleLoadOlder = async () => {
     if (!selectedId || !olderCursor || loadingOlder) return;
+    const roomId = selectedId;
     setLoadingOlder(true);
     const el = scrollContainerRef.current;
     const prevScrollHeight = el?.scrollHeight || 0;
 
     try {
       const res = await authFetch(
-        `/api/conversations/${encodeURIComponent(selectedId)}/messages?cursor=${encodeURIComponent(olderCursor)}&limit=30`
+        `/api/conversations/${encodeURIComponent(roomId)}/messages?cursor=${encodeURIComponent(olderCursor)}&limit=30`
       );
       const json = await res.json().catch(() => null);
-      if (res.ok && Array.isArray(json?.items)) {
+      if (selectedIdRef.current !== roomId) return;
+      if (!res.ok) {
+        setChatActionError(extractApiError(json, "Không thể tải tin nhắn cũ hơn.", res.status));
+        return;
+      }
+      if (Array.isArray(json?.items)) {
         const items = json.items as UIMessage[];
-        setOlderMessages((prev) => [...items, ...prev]);
+        skipNextAutoScrollRef.current = true;
+        setOlderMessages((prev) => mergeOrderedMessages(prev, items));
         setOlderCursor(json?.pagination?.nextCursor || null);
         setHasOlder(Boolean(json?.pagination?.hasMore));
 
         requestAnimationFrame(() => {
-          if (el) {
+          if (el && selectedIdRef.current === roomId) {
             const delta = el.scrollHeight - prevScrollHeight;
             el.scrollTop += delta;
           }
         });
+      }
+    } catch {
+      if (selectedIdRef.current === roomId) {
+        setChatActionError("Lỗi kết nối khi tải tin nhắn cũ hơn.");
       }
     } finally {
       setLoadingOlder(false);
@@ -503,7 +542,7 @@ function MessagesContent() {
       );
       const json = await res.json().catch(() => null);
       if (!res.ok) {
-        throw new Error(json?.error || "Không thể gửi tin nhắn.");
+        throw new Error(extractApiError(json, "Không thể gửi tin nhắn.", res.status));
       }
 
       if (json?.contactWarning && selectedIdRef.current === targetConvId) {
@@ -625,7 +664,7 @@ function MessagesContent() {
       });
       const intentJson = await intentRes.json().catch(() => null);
       if (!intentRes.ok || !intentJson?.sessionId || !intentJson?.files?.[0]?.path) {
-        throw new Error(intentJson?.error || "Không thể cấp quyền tải ảnh chat.");
+        throw new Error(extractApiError(intentJson, "Không thể cấp quyền tải ảnh chat.", intentRes.status));
       }
 
       sessionId = String(intentJson.sessionId);
@@ -647,7 +686,7 @@ function MessagesContent() {
       });
       if (!finalizeRes.ok) {
         const fJson = await finalizeRes.json().catch(() => null);
-        throw new Error(fJson?.error || "Xác nhận ảnh đính kèm thất bại.");
+        throw new Error(extractApiError(fJson, "Xác nhận ảnh đính kèm thất bại.", finalizeRes.status));
       }
 
       const clientMessageId = `img_${Date.now()}_${safeRandomId().slice(0, 8)}`;
@@ -677,11 +716,12 @@ function MessagesContent() {
         }
       );
     } catch (err: unknown) {
-      if (sessionId && issuedPath) {
+      if (sessionId) {
+        // Không truyền paths để server đóng hẳn phiên upload (cleaned) thay vì giữ ở pending
         await authFetch("/api/uploads/cleanup", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sessionId, paths: [issuedPath] }),
+          body: JSON.stringify({ sessionId }),
         }).catch(() => undefined);
       }
       if (selectedIdRef.current === targetConvId) {
@@ -708,7 +748,7 @@ function MessagesContent() {
       });
       const json = await res.json().catch(() => null);
       if (!res.ok) {
-        throw new Error(json?.error || "Không thể xử lý yêu cầu an toàn.");
+        throw new Error(extractApiError(json, "Không thể xử lý yêu cầu an toàn.", res.status));
       }
       setModerationFeedback(json?.message || "Đã cập nhật.");
       if (action === "report") {
@@ -741,9 +781,9 @@ function MessagesContent() {
   const blockedByMe = Boolean(selectedConv?.blockedBy?.[uid]);
 
   return (
-    <RequireVerified>
+    <>
       <div className="max-w-6xl mx-auto px-2 sm:px-4 py-3 sm:py-4">
-        <div className="bg-surface border border-surface-border rounded-2xl shadow-card overflow-hidden flex h-[calc(100dvh-148px)] md:h-[calc(100dvh-104px)] min-h-[460px]">
+        <div className="bg-surface border border-surface-border rounded-2xl shadow-card overflow-hidden flex h-[calc(100dvh-164px-env(safe-area-inset-bottom,0px))] md:h-[calc(100dvh-104px)] min-h-[280px] md:min-h-[460px]">
           {/* CỘT TRÁI: DANH SÁCH HỘI THOẠI */}
           <aside
             className={`w-full md:w-80 lg:w-96 border-r border-surface-border flex flex-col bg-surface ${
@@ -905,7 +945,7 @@ function MessagesContent() {
                       <Button
                         size="sm"
                         variant="outline"
-                        leftIcon={<Flag className="w-3.5 h-3.5 text-urgent" />}
+                        leftIcon={<Flag className="w-3.5 h-3.5 text-urgent-solid" />}
                         onClick={() => {
                           setModerationFeedback(null);
                           setIsModerationOpen(true);
@@ -961,7 +1001,10 @@ function MessagesContent() {
                       </span>
                       <button
                         type="button"
-                        onClick={fetchInbox}
+                        onClick={() => {
+                          setStreamDisconnected(false);
+                          setReconnectEpoch((n) => n + 1);
+                        }}
                         className="font-semibold underline"
                       >
                         Đồng bộ lại
@@ -999,8 +1042,9 @@ function MessagesContent() {
                     mergedMessages.map((msg) => {
                       const isMine = msg.senderId === uid;
                       const imgUrl =
+                        (msg.attachmentPath ? signedUrlMap[msg.attachmentPath] : undefined) ||
                         msg.attachmentUrl ||
-                        (msg.attachmentPath ? signedUrlMap[msg.attachmentPath] : undefined);
+                        undefined;
 
                       return (
                         <div
@@ -1023,6 +1067,11 @@ function MessagesContent() {
                                     width={280}
                                     height={240}
                                     unoptimized
+                                    onLoad={() => {
+                                      if (msg.attachmentPath) {
+                                        retriedSignedPaths.current.delete(msg.attachmentPath);
+                                      }
+                                    }}
                                     onError={() => {
                                       const p = msg.attachmentPath;
                                       if (p && selectedId && !retriedSignedPaths.current.has(p)) {
@@ -1061,6 +1110,11 @@ function MessagesContent() {
                               </button>
                             )}
                           </div>
+                          {msg.localState === "failed" && msg.localError && (
+                            <p className="px-1 text-[10px] text-red-600 max-w-[78%]">
+                              {msg.localError}
+                            </p>
+                          )}
                         </div>
                       );
                     })
@@ -1083,8 +1137,9 @@ function MessagesContent() {
                     {blockedByMe && (
                       <button
                         type="button"
+                        disabled={moderationBusy}
                         onClick={() => handleModerationAction("unblock")}
-                        className="text-primary font-semibold hover:underline"
+                        className="text-primary font-semibold hover:underline disabled:opacity-50"
                       >
                         Mở chặn cuộc trò chuyện
                       </button>
@@ -1211,20 +1266,22 @@ function MessagesContent() {
           </div>
         </Modal>
       </div>
-    </RequireVerified>
+    </>
   );
 }
 
 export default function MessagesPage() {
   return (
-    <React.Suspense
-      fallback={
-        <div className="max-w-6xl mx-auto p-6 text-center text-sm text-text-muted">
-          Đang tải hộp thư tin nhắn...
-        </div>
-      }
-    >
-      <MessagesContent />
-    </React.Suspense>
+    <RequireVerified>
+      <React.Suspense
+        fallback={
+          <div className="max-w-6xl mx-auto p-6 text-center text-sm text-text-muted">
+            Đang tải hộp thư tin nhắn...
+          </div>
+        }
+      >
+        <MessagesContent />
+      </React.Suspense>
+    </RequireVerified>
   );
 }

@@ -110,6 +110,7 @@ export async function compressListingImage(file: File): Promise<CompressedResult
   let sourceHeight = 0;
   let drawableSource: ImageBitmap | HTMLImageElement | null = null;
   let objectUrlToRevoke: string | null = null;
+  let canvas: HTMLCanvasElement | null = null;
 
   try {
     if (typeof createImageBitmap === "function") {
@@ -141,7 +142,11 @@ export async function compressListingImage(file: File): Promise<CompressedResult
       960
     );
 
-    const canvas = document.createElement("canvas");
+    if (targetWidth <= 0 || targetHeight <= 0) {
+      throw new Error("Kích thước ảnh không hợp lệ.");
+    }
+
+    canvas = document.createElement("canvas");
     canvas.width = targetWidth;
     canvas.height = targetHeight;
     const ctx = canvas.getContext("2d");
@@ -149,11 +154,15 @@ export async function compressListingImage(file: File): Promise<CompressedResult
       throw new Error("Trình duyệt không hỗ trợ Canvas 2D");
     }
 
+    // Tô nền trắng trước khi vẽ để ảnh PNG trong suốt không bị nền đen khi Safari fallback sang JPEG
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, targetWidth, targetHeight);
     ctx.drawImage(drawableSource, 0, 0, targetWidth, targetHeight);
 
     // 2. Thử xuất WebP trước
+    const activeCanvas = canvas;
     let outputBlob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob((b) => resolve(b), "image/webp", 0.78)
+      activeCanvas.toBlob((b) => resolve(b), "image/webp", 0.78)
     );
 
     let finalMimeType: "image/webp" | "image/jpeg" = "image/webp";
@@ -162,7 +171,7 @@ export async function compressListingImage(file: File): Promise<CompressedResult
       // Safari / iOS fallback sang JPEG
       finalMimeType = "image/jpeg";
       outputBlob = await new Promise<Blob | null>((resolve) =>
-        canvas.toBlob((b) => resolve(b), "image/jpeg", 0.82)
+        activeCanvas.toBlob((b) => resolve(b), "image/jpeg", 0.82)
       );
     }
 
@@ -174,7 +183,7 @@ export async function compressListingImage(file: File): Promise<CompressedResult
     let currentQuality = 0.7;
     while (outputBlob.size > 1.5 * 1024 * 1024 && currentQuality >= 0.5) {
       const nextBlob = await new Promise<Blob | null>((resolve) =>
-        canvas.toBlob((b) => resolve(b), finalMimeType, currentQuality)
+        activeCanvas.toBlob((b) => resolve(b), finalMimeType, currentQuality)
       );
       if (nextBlob) {
         outputBlob = nextBlob;
@@ -194,6 +203,10 @@ export async function compressListingImage(file: File): Promise<CompressedResult
       extension: finalMimeType === "image/webp" ? "webp" : "jpg",
     };
   } finally {
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
     if (drawableSource && "close" in drawableSource && typeof drawableSource.close === "function") {
       drawableSource.close();
     }

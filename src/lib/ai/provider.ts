@@ -60,6 +60,18 @@ function combineSignals(timeoutMs: number, externalSignal?: AbortSignal): {
   };
 }
 
+export function buildGeminiGenerationConfig(model: string): Record<string, unknown> {
+  const config: Record<string, unknown> = {
+    temperature: 0.3,
+    maxOutputTokens: 1500,
+  };
+  // Gemini 2.5 bật thinking mặc định và ăn chung quỹ maxOutputTokens -> tắt thinkingBudget để tránh cắt cụt / 503 rỗng
+  if (/^gemini-2\.5/i.test(model.trim())) {
+    config.thinkingConfig = { thinkingBudget: 0 };
+  }
+  return config;
+}
+
 class GeminiProvider implements AIProvider {
   public readonly name = "gemini";
   constructor(private readonly apiKey: string, private readonly model: string) {}
@@ -95,10 +107,7 @@ class GeminiProvider implements AIProvider {
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: req.systemPrompt }] },
             contents,
-            generationConfig: {
-              temperature: 0.3,
-              maxOutputTokens: 700,
-            },
+            generationConfig: buildGeminiGenerationConfig(this.model),
           }),
           signal,
         });

@@ -15,6 +15,8 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    testTimeout: 15000,
+    maxWorkers: 2,
     exclude: ["**/node_modules/**", "**/dist/**", "tests/rules/**"],
     env: {
       FIREBASE_PROJECT_ID: "cho-pass-sv-dev",

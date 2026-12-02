@@ -25,7 +25,6 @@ export async function POST(
     await convRef.update({
       [`unreadCountByUser.${auth.uid}`]: 0,
       [`readAtByUser.${auth.uid}`]: FieldValue.serverTimestamp(),
-      readBy: FieldValue.arrayUnion(auth.uid),
     });
 
     return withNoStore(

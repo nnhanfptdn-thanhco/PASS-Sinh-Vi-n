@@ -63,8 +63,9 @@ export async function processListingOperationJob(jobId: string): Promise<Process
   const jobRef = adminDb.collection("listingOperationJobs").doc(jobId);
   const now = new Date();
 
-  // 1. Lấy lease nguyên tử để tránh hai worker chạy trùng nhau
-  const jobData = await adminDb.runTransaction(async (tx) => {
+  // 1. Lấy lease nguyên tử để tránh hai worker chạy trùng nhau; nếu tiếp quản lease đã hết hạn (worker trước crash),
+  // tăng attempts ngay để job poison-pill không lặp vô hạn mà chuyển sang dead_letter.
+  const leaseResult = await adminDb.runTransaction(async (tx) => {
     const snap = await tx.get(jobRef);
     if (!snap.exists) return null;
     const d = snap.data() as Record<string, unknown>;
@@ -82,15 +83,32 @@ export async function processListingOperationJob(jobId: string): Promise<Process
       return null; // Đang có worker khác giữ lease
     }
 
+    const wasStaleProcessing = d.status === "processing" && leaseMs > 0 && leaseMs <= now.getTime();
+    const nextAttempts = Number(d.attempts || 0) + (wasStaleProcessing ? 1 : 0);
+
+    if (wasStaleProcessing && nextAttempts >= MAX_ATTEMPTS) {
+      tx.update(jobRef, {
+        status: "dead_letter",
+        attempts: nextAttempts,
+        deadLetter: true,
+        leaseUntil: null,
+        nextAttemptAt: null,
+        lastError: "Worker crash/timeout lặp lại vượt quá số lần thử tối đa",
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      return { deadLetteredOnTakeover: true, job: { ...d, attempts: nextAttempts } as unknown as ListingOperationJobData };
+    }
+
     tx.update(jobRef, {
       status: "processing",
+      attempts: nextAttempts,
       leaseUntil: new Date(now.getTime() + LEASE_MS),
       updatedAt: FieldValue.serverTimestamp(),
     });
-    return d as unknown as ListingOperationJobData;
+    return { deadLetteredOnTakeover: false, job: { ...d, attempts: nextAttempts } as unknown as ListingOperationJobData };
   });
 
-  if (!jobData) {
+  if (!leaseResult) {
     return {
       completed: false,
       deadLetter: false,
@@ -99,6 +117,33 @@ export async function processListingOperationJob(jobId: string): Promise<Process
       batchesCommitted: 0,
     };
   }
+
+  if (leaseResult.deadLetteredOnTakeover) {
+    const j = leaseResult.job;
+    await recordDeadLetterAlert({
+      sourceCollection: "listingOperationJobs",
+      sourceDocId: jobId,
+      step: "leaseTakeoverPoisonPill",
+      error: new Error("Worker crash/timeout lặp lại vượt quá số lần thử tối đa"),
+      attempts: j.attempts,
+      dataToResume: {
+        listingId: j.listingId,
+        type: j.type,
+        processedReservations: Number(j.processedReservations || 0),
+        processedReports: Number(j.processedReports || 0),
+      },
+    });
+    return {
+      completed: false,
+      deadLetter: true,
+      processedReservations: Number(j.processedReservations || 0),
+      processedReports: Number(j.processedReports || 0),
+      batchesCommitted: 0,
+      error: "Worker crash/timeout lặp lại vượt quá số lần thử tối đa",
+    };
+  }
+
+  const jobData = leaseResult.job;
 
   let processedReservations = Number(jobData.processedReservations || 0);
   let processedReports = Number(jobData.processedReports || 0);
@@ -164,10 +209,14 @@ export async function processListingOperationJob(jobId: string): Promise<Process
       }
 
       if (pendingDecremented > 0) {
+        const listingStatSnap = await listingReservationStatsRef(jobData.listingId).get();
+        const curListingPending = listingStatSnap.exists
+          ? Math.max(0, Number(listingStatSnap.data()?.pendingCount ?? 0))
+          : 0;
         batch.set(
           listingReservationStatsRef(jobData.listingId),
           {
-            pendingCount: FieldValue.increment(-pendingDecremented),
+            pendingCount: Math.max(0, curListingPending - pendingDecremented),
             updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
@@ -175,19 +224,28 @@ export async function processListingOperationJob(jobId: string): Promise<Process
         ops++;
       }
 
-      for (const [bUid, dec] of Array.from(buyerPendingDec.entries())) {
-        if (ops + 2 > MAX_BATCH_WRITES) {
-          break;
-        }
-        batch.set(
-          userReservationStatsRef(bUid),
-          {
-            pendingCount: FieldValue.increment(-dec),
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true }
+      const buyerEntries = Array.from(buyerPendingDec.entries());
+      if (buyerEntries.length > 0) {
+        const buyerSnaps = await Promise.all(
+          buyerEntries.map(([bUid]) => userReservationStatsRef(bUid).get())
         );
-        ops++;
+        buyerEntries.forEach(([bUid, dec], idx) => {
+          if (ops + 2 > MAX_BATCH_WRITES) {
+            return;
+          }
+          const curBuyerPending = buyerSnaps[idx]?.exists
+            ? Math.max(0, Number(buyerSnaps[idx].data()?.pendingCount ?? 0))
+            : 0;
+          batch.set(
+            userReservationStatsRef(bUid),
+            {
+              pendingCount: Math.max(0, curBuyerPending - dec),
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+          ops++;
+        });
       }
 
       processedReservations += docsToProcess.length;
@@ -423,7 +481,16 @@ export async function processPendingListingOperationJobs(now: Date = new Date())
         .where("deadLetter", "==", false)
         .limit(20)
         .get();
-      docs = snap.docs.filter((d) => d.data().status === "pending");
+      docs = snap.docs.filter((d) => {
+        const st = d.data().status;
+        if (st === "pending") return true;
+        if (st === "processing") {
+          const lu = d.data().leaseUntil as { toMillis?: () => number } | Date | null | undefined;
+          const luMs = lu instanceof Date ? lu.getTime() : typeof lu?.toMillis === "function" ? lu.toMillis() : 0;
+          return luMs <= now.getTime();
+        }
+        return false;
+      });
     } else {
       throw err;
     }

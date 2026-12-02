@@ -8,7 +8,7 @@ import Link from "next/link";
 import { Button } from "@/components/ui/Button";
 
 export function RequireVerified({ children }: { children: React.ReactNode }) {
-  const { user, profile, role, isLoading } = useAuth();
+  const { user, profile, role, isLoading, isVerificationLoaded } = useAuth();
   const router = useRouter();
   const pathname = usePathname();
 
@@ -24,7 +24,7 @@ export function RequireVerified({ children }: { children: React.ReactNode }) {
     }
   }, [user, isLoading, router, pathname]);
 
-  if (isLoading || !user) {
+  if (isLoading || !user || (!isVerified && !isVerificationLoaded)) {
     return (
       <div className="min-h-[50vh] flex flex-col items-center justify-center p-6 text-center">
         <Loader2 className="w-8 h-8 animate-spin text-primary mb-3" />

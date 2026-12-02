@@ -1,5 +1,6 @@
 import { adminDb } from "@/lib/firebase/admin";
 import { ApiError } from "./http";
+import { redactErrorMessage } from "./request-utils";
 
 export interface RateLimitOptions {
   scope:
@@ -36,21 +37,14 @@ export async function consumeRateLimit({
   const now = Date.now();
   const windowMs = windowSec * 1000;
   const windowIndex = Math.floor(now / windowMs);
+  const safeScope = String(scope || "default").replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 64);
   const safeKey = String(key || "unknown").replace(/[^A-Za-z0-9_.:-]/g, "_").slice(0, 120);
-  const docId = `${scope}_${safeKey}_${windowIndex}`;
+  const docId = `${safeScope}_${safeKey}_${windowIndex}`;
 
   const windowExpiresAt = new Date((windowIndex + 1) * windowMs);
   const retryAfter = Math.max(1, Math.ceil(((windowIndex + 1) * windowMs - now) / 1000));
 
-  try {
-    if (
-      !adminDb ||
-      typeof adminDb.collection !== "function" ||
-      typeof adminDb.runTransaction !== "function"
-    ) {
-      throw new Error("adminDb is not configured or missing runTransaction");
-    }
-
+  const runTx = async () => {
     const rateLimitRef = adminDb.collection("rateLimits").doc(docId);
 
     return await adminDb.runTransaction(async (transaction) => {
@@ -72,8 +66,8 @@ export async function consumeRateLimit({
       transaction.set(
         rateLimitRef,
         {
-          scope,
-          key,
+          scope: safeScope,
+          key: safeKey,
           count: nextCount,
           expiresAt: windowExpiresAt,
           windowExpiresAt,
@@ -88,11 +82,34 @@ export async function consumeRateLimit({
         resetAt: windowExpiresAt.getTime(),
       };
     });
+  };
+
+  try {
+    if (
+      !adminDb ||
+      typeof adminDb.collection !== "function" ||
+      typeof adminDb.runTransaction !== "function"
+    ) {
+      throw new Error("adminDb is not configured or missing runTransaction");
+    }
+
+    try {
+      return await runTx();
+    } catch (firstErr: unknown) {
+      if (firstErr instanceof ApiError) throw firstErr;
+      const errCode = (firstErr as { code?: number | string })?.code;
+      const errMsg = firstErr instanceof Error ? firstErr.message : String(firstErr || "");
+      // Thử lại 1 lần ngắn khi gặp tranh chấp transaction Firestore (ABORTED / code 10)
+      if (errCode === 10 || errCode === "aborted" || /ABORTED|contention/i.test(errMsg)) {
+        return await runTx();
+      }
+      throw firstErr;
+    }
   } catch (err: unknown) {
     if (err instanceof ApiError) {
       throw err;
     }
-    console.error("[RATE_LIMIT_ERROR] Lỗi hệ thống rate limit (Fail-Closed):", err);
+    console.error("[RATE_LIMIT_ERROR] Lỗi hệ thống rate limit (Fail-Closed):", redactErrorMessage(err));
     throw new ApiError(
       503,
       "RATE_LIMIT_UNAVAILABLE",

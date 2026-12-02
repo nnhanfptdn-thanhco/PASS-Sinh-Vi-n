@@ -44,13 +44,18 @@ export async function compressAndAnalyzeImage(
       let width = img.naturalWidth || img.width;
       let height = img.naturalHeight || img.height;
 
+      if (width <= 0 || height <= 0) {
+        reject(new Error("Kích thước ảnh không hợp lệ."));
+        return;
+      }
+
       // Tính tỉ lệ co về maxDimension
       if (width > maxDimension || height > maxDimension) {
         if (width > height) {
-          height = Math.round((height * maxDimension) / width);
+          height = Math.max(1, Math.round((height * maxDimension) / width));
           width = maxDimension;
         } else {
-          width = Math.round((width * maxDimension) / height);
+          width = Math.max(1, Math.round((width * maxDimension) / height));
           height = maxDimension;
         }
       }
@@ -60,11 +65,20 @@ export async function compressAndAnalyzeImage(
       canvas.height = height;
       const ctx = canvas.getContext("2d");
 
+      const releaseCanvas = () => {
+        canvas.width = 0;
+        canvas.height = 0;
+      };
+
       if (!ctx) {
+        releaseCanvas();
         reject(new Error("Không thể khởi tạo Canvas 2D"));
         return;
       }
 
+      // Tô nền trắng để ảnh PNG trong suốt không biến thành nền đen trên Safari iOS/iPadOS khi fallback JPEG
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, width, height);
       // Vẽ ảnh lên canvas (quá trình này tự động làm sạch EXIF vị trí)
       ctx.drawImage(img, 0, 0, width, height);
 
@@ -72,48 +86,53 @@ export async function compressAndAnalyzeImage(
       const imgData = ctx.getImageData(0, 0, width, height);
       const qualityCheck = analyzeImagePixels(imgData);
 
-      // Xuất ra WebP, fallback JPEG nếu Safari trả PNG
-      const exportWithFallback = (targetMime: "image/webp" | "image/jpeg", q: number) => {
-        canvas.toBlob(
-          (blob) => {
-            if (!blob) {
-              reject(new Error("Lỗi khi xuất Blob từ canvas"));
-              return;
-            }
-            // Safari trả image/png khi không hỗ trợ encode WebP -> chuyển sang JPEG
-            if (targetMime === "image/webp" && blob.type !== "image/webp") {
-              exportWithFallback("image/jpeg", q);
-              return;
-            }
-            const mime = blob.type === "image/jpeg" ? "image/jpeg" : "image/webp";
-            let currentQ = q;
-            let dataUrl = canvas.toDataURL(mime, currentQ);
+      const canvasToBlobAsync = (mime: "image/webp" | "image/jpeg", q: number) =>
+        new Promise<Blob | null>((res) => canvas.toBlob((b) => res(b), mime, q));
 
-            // Giảm chất lượng nếu kích thước Data URL vượt ngưỡng 480KB (P1-11)
-            const MAX_DATA_URL_CHARS = 480 * 1024;
-            if (dataUrl.length > MAX_DATA_URL_CHARS && currentQ > 0.5) {
-              currentQ = 0.6;
+      // Xuất ra WebP, fallback JPEG nếu Safari trả PNG; hạ chất lượng đồng bộ cho cả blob và dataUrl
+      (async () => {
+        try {
+          let mime: "image/webp" | "image/jpeg" = "image/webp";
+          let blob = await canvasToBlobAsync("image/webp", quality);
+          if (!blob || blob.type !== "image/webp") {
+            mime = "image/jpeg";
+            blob = await canvasToBlobAsync("image/jpeg", quality);
+          }
+          if (!blob) {
+            throw new Error("Lỗi khi xuất Blob từ canvas");
+          }
+
+          let currentQ = quality;
+          let dataUrl = canvas.toDataURL(mime, currentQ);
+
+          // Giảm chất lượng đồng bộ cho cả blob và dataUrl nếu vượt ngưỡng
+          const MAX_DATA_URL_CHARS = 480 * 1024;
+          if (dataUrl.length > MAX_DATA_URL_CHARS && currentQ > 0.5) {
+            currentQ = 0.6;
+            dataUrl = canvas.toDataURL(mime, currentQ);
+            if (dataUrl.length > MAX_DATA_URL_CHARS) {
+              currentQ = 0.5;
               dataUrl = canvas.toDataURL(mime, currentQ);
-              if (dataUrl.length > MAX_DATA_URL_CHARS) {
-                currentQ = 0.5;
-                dataUrl = canvas.toDataURL(mime, currentQ);
-              }
             }
+            const smallerBlob = await canvasToBlobAsync(mime, currentQ);
+            if (smallerBlob) {
+              blob = smallerBlob;
+            }
+          }
 
-            resolve({
-              blob,
-              dataUrl,
-              width,
-              height,
-              quality: qualityCheck,
-            });
-          },
-          targetMime,
-          q
-        );
-      };
-
-      exportWithFallback("image/webp", quality);
+          resolve({
+            blob,
+            dataUrl,
+            width,
+            height,
+            quality: qualityCheck,
+          });
+        } catch (exportErr) {
+          reject(exportErr);
+        } finally {
+          releaseCanvas();
+        }
+      })();
     };
     img.onerror = () => {
       cleanupUrl();

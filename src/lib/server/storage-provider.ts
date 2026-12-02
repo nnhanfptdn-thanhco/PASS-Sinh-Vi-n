@@ -21,10 +21,15 @@ export interface StorageObjectMetadata {
   exists: boolean;
   contentType: string;
   sizeBytes: number;
+  format?: "webp" | "jpg";
   sessionId?: string;
   createdAtMs?: number;
   secureUrl?: string;
 }
+
+const CLOUDINARY_FETCH_TIMEOUT_MS = 10_000;
+const CLOUDINARY_BULK_DELETE_TIMEOUT_MS = 15_000;
+const MAX_PRIVATE_MEDIA_BYTES = 12 * 1024 * 1024;
 
 export interface ListedStorageObject {
   path: string;
@@ -120,10 +125,11 @@ export function createUploadDescriptor(params: {
     return { provider: "firebase" };
   }
 
-  const { publicId, deliveryType } = parseStoragePathForCloudinary(params.storagePath);
+  const { publicId, format, deliveryType } = parseStoragePathForCloudinary(params.storagePath);
   const timestamp = String(params.nowSec ?? Math.floor(Date.now() / 1000));
   const overwrite = params.kind === "avatar" ? "true" : "false";
-  const allowedFormats = "webp,jpg,jpeg";
+  // Khóa chặt đúng 1 định dạng khớp đuôi storagePath để tránh lệch .jpg/.webp khiến cron xóa nhầm ảnh
+  const allowedFormats = format === "jpg" ? "jpg,jpeg" : "webp";
   const context = `sessionId=${params.sessionId}`;
 
   const signedParams: Record<string, string> = {
@@ -149,12 +155,13 @@ export function createUploadDescriptor(params: {
 }
 
 /**
- * Kiểm tra xem URL công khai (tin đăng / avatar) có thuộc Cloudinary account của hệ thống và đúng thư mục user hay không.
+ * Trích xuất đường dẫn đối tượng logic (ví dụ: `public/listings/{uid}/{draftId}/{file}.webp`)
+ * từ URL công khai Cloudinary nếu URL hợp lệ, thuộc đúng cloudName của hệ thống và khớp regex.
  */
-export function isAllowedCloudinaryPublicUrl(
+export function extractCloudinaryPublicObjectPath(
   url: string,
   expectedObjectRegex: RegExp
-): boolean {
+): string | null {
   const cfg = getCloudinaryConfig();
   const cloudName =
     cfg?.cloudName ||
@@ -163,27 +170,48 @@ export function isAllowedCloudinaryPublicUrl(
       process.env.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME ||
       ""
     ).trim();
-  if (!cloudName) return false;
+  if (!cloudName) return null;
 
   try {
     const u = new URL(url);
-    if (u.protocol !== "https:" || u.hostname !== "res.cloudinary.com") {
-      return false;
+    if (
+      u.protocol !== "https:" ||
+      u.hostname !== "res.cloudinary.com" ||
+      u.port !== "" ||
+      u.username !== "" ||
+      u.password !== "" ||
+      u.search !== "" ||
+      u.hash !== ""
+    ) {
+      return null;
+    }
+    if (/%2f|%2e|%5c/i.test(u.pathname)) {
+      return null;
     }
     const prefix = `/${cloudName}/image/upload/`;
     if (!u.pathname.startsWith(prefix)) {
-      return false;
+      return null;
     }
     let remainder = decodeURIComponent(u.pathname.slice(prefix.length));
     // Bỏ segment version tùy chọn (vd: v1764123456/)
     remainder = remainder.replace(/^v\d+\//, "");
     if (remainder.includes("..") || remainder.includes("\\")) {
-      return false;
+      return null;
     }
-    return expectedObjectRegex.test(remainder);
+    return expectedObjectRegex.test(remainder) ? remainder : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+/**
+ * Kiểm tra xem URL công khai (tin đăng / avatar) có thuộc Cloudinary account của hệ thống và đúng thư mục user hay không.
+ */
+export function isAllowedCloudinaryPublicUrl(
+  url: string,
+  expectedObjectRegex: RegExp
+): boolean {
+  return extractCloudinaryPublicObjectPath(url, expectedObjectRegex) !== null;
 }
 
 /**
@@ -224,6 +252,7 @@ export async function getStorageObjectMetadata(
       Authorization: cloudinaryBasicAuthHeader(cfg),
     },
     cache: "no-store",
+    signal: AbortSignal.timeout(CLOUDINARY_FETCH_TIMEOUT_MS),
   });
 
   if (res.status === 404) {
@@ -243,10 +272,12 @@ export async function getStorageObjectMetadata(
   };
 
   const fmt = (json.format || "").toLowerCase();
+  const normalizedFormat: "webp" | "jpg" | undefined =
+    fmt === "webp" ? "webp" : fmt === "jpg" || fmt === "jpeg" ? "jpg" : undefined;
   const contentType =
-    fmt === "webp"
+    normalizedFormat === "webp"
       ? "image/webp"
-      : fmt === "jpg" || fmt === "jpeg"
+      : normalizedFormat === "jpg"
       ? "image/jpeg"
       : fmt
       ? `image/${fmt}`
@@ -258,6 +289,7 @@ export async function getStorageObjectMetadata(
     exists: true,
     contentType,
     sizeBytes,
+    format: normalizedFormat,
     sessionId: json.context?.custom?.sessionId,
     createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : undefined,
     secureUrl: typeof json.secure_url === "string" ? json.secure_url : undefined,
@@ -299,6 +331,7 @@ export async function deleteStorageObject(storagePath: string): Promise<void> {
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: form.toString(),
       cache: "no-store",
+      signal: AbortSignal.timeout(CLOUDINARY_FETCH_TIMEOUT_MS),
     }
   );
 
@@ -369,6 +402,7 @@ export async function listStorageObjectsByPrefix(
       method: "GET",
       headers: { Authorization: cloudinaryBasicAuthHeader(cfg) },
       cache: "no-store",
+      signal: AbortSignal.timeout(CLOUDINARY_FETCH_TIMEOUT_MS),
     }
   );
 
@@ -414,11 +448,17 @@ export async function deleteStoragePrefixAndCheckEmpty(prefix: string): Promise<
   const cleanPrefix = prefix.replace(/^\/+/, "");
   const deliveryType = cleanPrefix.startsWith("private/") ? "authenticated" : "upload";
 
+  let nextCursor: string | undefined;
+  let completedCleanly = false;
+
   for (let round = 0; round < 10; round++) {
     const qs = new URLSearchParams({
       prefix: cleanPrefix,
       invalidate: "true",
     });
+    if (nextCursor) {
+      qs.set("next_cursor", nextCursor);
+    }
     const res = await fetch(
       `https://api.cloudinary.com/v1_1/${encodeURIComponent(
         cfg.cloudName
@@ -427,30 +467,44 @@ export async function deleteStoragePrefixAndCheckEmpty(prefix: string): Promise<
         method: "DELETE",
         headers: { Authorization: cloudinaryBasicAuthHeader(cfg) },
         cache: "no-store",
+        signal: AbortSignal.timeout(CLOUDINARY_BULK_DELETE_TIMEOUT_MS),
       }
     );
     if (!res.ok && res.status !== 404) {
       const txt = await res.text().catch(() => "");
       throw new Error(`CLOUDINARY_DELETE_PREFIX_ERROR:${res.status}:${txt.slice(0, 120)}`);
     }
-    const json = (await res.json().catch(() => ({}))) as { partial?: boolean };
+    const json = (await res.json().catch(() => ({}))) as {
+      partial?: boolean;
+      next_cursor?: string;
+    };
     if (!json.partial) {
+      completedCleanly = true;
       break;
     }
+    nextCursor = typeof json.next_cursor === "string" && json.next_cursor ? json.next_cursor : undefined;
   }
 
-  const check = await listStorageObjectsByPrefix(cleanPrefix, { maxResults: 1 });
-  if (check.items.length > 0) {
-    throw new Error(`STORAGE_PREFIX_NOT_EMPTY:${prefix}`);
+  // Chỉ gọi thêm listStorageObjectsByPrefix khi vòng xóa còn partial (tiết kiệm 50% hạn mức Admin API 500/giờ)
+  if (!completedCleanly) {
+    const check = await listStorageObjectsByPrefix(cleanPrefix, { maxResults: 1 });
+    if (check.items.length > 0) {
+      throw new Error(`STORAGE_PREFIX_NOT_EMPTY:${prefix}`);
+    }
   }
 }
 
-function getPrivateMediaSigningKey(): string {
+function getPrivateMediaSigningKey(): Buffer {
   const cfg = getCloudinaryConfig();
-  if (cfg?.apiSecret) return cfg.apiSecret;
-  const fallback = (process.env.STUDENT_ID_HMAC_SECRET || "").trim();
-  if (fallback) return fallback;
-  throw new Error("PRIVATE_MEDIA_SIGNING_SECRET_MISSING");
+  const baseSecret = cfg?.apiSecret || (process.env.STUDENT_ID_HMAC_SECRET || "").trim();
+  if (!baseSecret) {
+    throw new Error("PRIVATE_MEDIA_SIGNING_SECRET_MISSING");
+  }
+  // Tách khóa theo domain (domain separation) thay vì dùng trực tiếp raw API secret
+  return crypto
+    .createHmac("sha256", baseSecret)
+    .update("chopass:private-media-token:v1")
+    .digest();
 }
 
 /**
@@ -464,13 +518,13 @@ export function mintPrivateMediaToken(
   if (!PRIVATE_PATH_RE.test(storagePath)) {
     throw new Error("INVALID_PRIVATE_MEDIA_PATH");
   }
-  const secret = getPrivateMediaSigningKey();
+  const key = getPrivateMediaSigningKey();
   const payload = Buffer.from(
     JSON.stringify({ p: storagePath, e: nowMs + ttlMs }),
     "utf-8"
   ).toString("base64url");
   const sig = crypto
-    .createHmac("sha256", secret)
+    .createHmac("sha256", key)
     .update(payload)
     .digest("base64url");
   return `${payload}.${sig}`;
@@ -491,15 +545,15 @@ export function verifyPrivateMediaToken(
   const payload = token.slice(0, dotIdx);
   const providedSig = token.slice(dotIdx + 1);
 
-  let secret: string;
+  let key: Buffer;
   try {
-    secret = getPrivateMediaSigningKey();
+    key = getPrivateMediaSigningKey();
   } catch {
     return { valid: false, reason: "SIGNING_SECRET_MISSING" };
   }
 
   const expectedSig = crypto
-    .createHmac("sha256", secret)
+    .createHmac("sha256", key)
     .update(payload)
     .digest("base64url");
 
@@ -595,39 +649,62 @@ export function buildCloudinaryPrivateDownloadUrl(
 }
 
 /**
- * Tải nội dung nhị phân ảnh riêng tư từ Cloudinary phía server (không tốn Admin API quota ở luồng chính).
+ * Tải luồng dữ liệu ảnh riêng tư từ Cloudinary phía server (không tốn Admin API quota, có timeout & giới hạn 12MB).
  */
 export async function fetchPrivateCloudinaryImage(
   storagePath: string
-): Promise<{ bytes: ArrayBuffer; contentType: string } | null> {
+): Promise<{ body: ReadableStream<Uint8Array> | ArrayBuffer; contentType: string; contentLength?: number } | null> {
   const cfg = getCloudinaryConfig();
   if (!cfg) return null;
 
   const { format } = parseStoragePathForCloudinary(storagePath);
   const fallbackMime = format === "jpg" ? "image/jpeg" : "image/webp";
 
-  const downloadUrl = buildCloudinaryPrivateDownloadUrl(storagePath, 60);
-  const res = await fetch(downloadUrl, { method: "GET", cache: "no-store" });
-  if (res.ok) {
+  const tryFetchSignedDownload = async (targetPath: string, defaultMime: string) => {
+    const downloadUrl = buildCloudinaryPrivateDownloadUrl(targetPath, 60);
+    const res = await fetch(downloadUrl, {
+      method: "GET",
+      cache: "no-store",
+      redirect: "follow",
+      signal: AbortSignal.timeout(CLOUDINARY_FETCH_TIMEOUT_MS),
+    });
+    if (!res.ok) return null;
+
+    const declaredLen = Number(res.headers.get("content-length") || 0);
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_PRIVATE_MEDIA_BYTES) {
+      throw new Error("PRIVATE_MEDIA_TOO_LARGE");
+    }
+
     const rawCt = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
     const contentType =
-      rawCt === "image/webp" || rawCt === "image/jpeg" ? rawCt : fallbackMime;
-    return {
-      bytes: await res.arrayBuffer(),
-      contentType,
-    };
-  }
+      rawCt === "image/webp" || rawCt === "image/jpeg" ? rawCt : defaultMime;
 
-  // Fallback qua Admin API secure_url nếu định dạng lưu thực tế khác đuôi mở rộng
-  const meta = await getStorageObjectMetadata(storagePath).catch(() => null);
-  if (meta?.exists && meta.secureUrl) {
-    const fallbackRes = await fetch(meta.secureUrl, { method: "GET", cache: "no-store" });
-    if (fallbackRes.ok) {
+    if (res.body) {
       return {
-        bytes: await fallbackRes.arrayBuffer(),
-        contentType: meta.contentType || fallbackMime,
+        body: res.body,
+        contentType,
+        contentLength: Number.isFinite(declaredLen) && declaredLen > 0 ? declaredLen : undefined,
       };
     }
+
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength > MAX_PRIVATE_MEDIA_BYTES) {
+      throw new Error("PRIVATE_MEDIA_TOO_LARGE");
+    }
+    return { body: buf, contentType, contentLength: buf.byteLength };
+  };
+
+  // Thử trực tiếp bằng định dạng của path (0 Admin API quota)
+  const primary = await tryFetchSignedDownload(storagePath, fallbackMime);
+  if (primary) return primary;
+
+  // Fallback nhẹ bằng cách thử định dạng ảnh còn lại (jpg <-> webp) cũng dùng 0 Admin API quota
+  const altExt = format === "jpg" ? "webp" : "jpg";
+  const altPath = storagePath.replace(/\.(webp|jpg)$/i, `.${altExt}`);
+  if (altPath !== storagePath) {
+    const altMime = altExt === "jpg" ? "image/jpeg" : "image/webp";
+    const alt = await tryFetchSignedDownload(altPath, altMime);
+    if (alt) return alt;
   }
 
   return null;
